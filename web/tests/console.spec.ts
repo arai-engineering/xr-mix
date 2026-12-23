@@ -142,3 +142,23 @@ test('Set a precise fader level and check studio tools',async({page})=>{
   await expect(page.getByRole('heading',{name:'Gain staging'})).toBeVisible()
   await expect(page.getByRole('button',{name:'Replace sends'})).toBeDisabled()
 })
+
+test('Pairing accepts eight digits and connects', async ({page})=>{
+  let paired = false
+  await page.route('**/api/state', async route=>{
+    if(!paired) await route.fulfill({status:401,json:{error:'Pair this device'}})
+    else await route.continue()
+  })
+  await page.route('**/api/pair', async route=>{
+    paired = route.request().postDataJSON().code === '12345678'
+    await route.fulfill({status:paired?200:401,json:{}})
+  })
+  await page.goto('/')
+  const field=page.getByLabel('Pairing code')
+  await field.fill('12')
+  await button(page,'Connect').click()
+  await expect(field).toBeVisible()
+  await field.fill('12345678')
+  await button(page,'Connect').click()
+  await expect(button(page,'Mute Kick')).toBeEnabled()
+})

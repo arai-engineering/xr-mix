@@ -92,7 +92,7 @@
       {@render brand()}
       <h1>Pair this console</h1>
       <p>Enter the eight-digit code from the XR Mix server.</p>
-      <input placeholder="00000000" aria-label="Pairing code" required maxlength="8" inputmode="numeric" pattern="[0-9]{8}" bind:value={code}/>
+      <input placeholder="00000000" aria-label="Pairing code" required maxlength="8" inputmode="numeric" pattern={'[0-9]{8}'} bind:value={code}/>
       <button class="primary">Connect</button>
     </form>
   </section>
