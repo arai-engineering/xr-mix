@@ -1,0 +1,225 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import {
+    AudioLines, SlidersVertical, ChartNoAxesColumn, Route, PanelsTopLeft, Save,
+    LockKeyhole, LockKeyholeOpen, Bot, Settings2, Usb, Layers, ChevronsUpDown,
+    MousePointer2, Headphones, Plus, ChevronDown, X, Radio
+  } from '@lucide/svelte'
+  import { mixer,ui,connect,pair,name,channels,returns,buses,dcas,effects,destinations,
+    change,number,defined,seq,toggle,writable,sources,notify,pad,strips } from './mixer.svelte'
+  import Strip from './Strip.svelte'
+  import Spectrum from './Spectrum.svelte'
+  import Channel from './Channel.svelte'
+  import Analyzer from './Analyzer.svelte'
+  import Routing from './Routing.svelte'
+  import Library from './Library.svelte'
+  import Rack from './Rack.svelte'
+
+  const tabs = [
+    {title:'Mixer',icon:SlidersVertical}, {title:'Channel',icon:AudioLines},
+    {title:'Analyzer',icon:ChartNoAxesColumn},{title:'Routing',icon:Route},
+    {title:'Effects',icon:PanelsTopLeft},{title:'Scenes',icon:Save},
+    {title:'USB',icon:Usb},{title:'Agents',icon:Bot},{title:'Settings',icon:Settings2}
+  ]
+  const base: Record<string,string[]> = {
+    '1–8':channels.slice(0,8), '9–16':channels.slice(8), 'All':channels,
+    'Returns':returns, 'Buses':buses, 'FX sends':effects, 'DCAs':dcas
+  }
+  let banks:Record<string,string[]> = $derived({...base,...mixer.profile?.layers,...ui.layers})
+  let rows = $derived((banks[ui.bank]??base['1–8']).filter(id=>strips.includes(id)))
+  let sendable = $derived(rows.some(id=>sources.includes(id)))
+  let destination = $derived(ui.page==='Mixer' && sendable ? ui.send : 0)
+  let code = $state('')
+  let status = $derived(!ui.online?'Reconnecting':mixer.demo?'Demo':mixer.connected?'Live':'Syncing')
+  let solos = $derived(seq(32).map(n=>'/-stat/solosw/'+pad(n)).filter(path=>number(path)))
+  let layerDialog=$state<HTMLDialogElement>()
+  let masterDialog=$state<HTMLDialogElement>()
+  let layerName = $state('')
+  let layer = $state<string[]>([])
+
+  onMount(() => {
+    try {ui.layers=JSON.parse(localStorage.getItem('xr.layers')??'{}')} catch {ui.layers={}}
+    void connect()
+    function shortcuts(event:KeyboardEvent) {
+      if(ui.pairing || event.repeat || event.ctrlKey || event.altKey || event.metaKey ||
+        document.querySelector('dialog[open]') ||
+        (event.target instanceof HTMLElement && event.target.matches('input,textarea,select,[contenteditable]'))) return
+      const key=event.key.toLowerCase()
+      if(key==='l') ui.locked=!ui.locked
+      if(key==='r') ui.peakReset++
+      if(/^[1-9]$/.test(key)) browse(tabs[Number(key)-1].title)
+      if(ui.page==='Mixer' && (key==='[' || key===']')) {
+        const labels=Object.keys(banks)
+        ui.bank=labels[(labels.indexOf(ui.bank)+labels.length+(key==='['?-1:1))%labels.length]
+        ui.send=0
+      }
+    }
+    window.addEventListener('keydown',shortcuts)
+    return ()=>window.removeEventListener('keydown',shortcuts)
+  })
+  function persist() {
+    try {localStorage.setItem('xr.layers',JSON.stringify(ui.layers))} catch {notify('Layout storage unavailable',true)}
+  }
+  function save() {
+    const key=layerName.trim()
+    if (!key || !layer.length || key in base || Object.hasOwn(mixer.profile?.layers??{},key)) {
+      notify('Choose strips and a unique layer name',true)
+      return
+    }
+    ui.layers[key]=layer
+    ui.bank=key
+    persist()
+    layerDialog?.close()
+  }
+  function browse(page: string) {
+    ui.page = page
+    if (page==='Channel' && ui.detail==='Sends' && !sources.includes(ui.selected)) ui.detail='Config'
+  }
+</script>
+
+{#snippet brand()}
+  <div class="brand">
+    <svg viewBox="0 0 36 32" width="32" height="32" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" aria-hidden="true">
+      <path d="M3 13v6M10 6v20M17 3v26M24 9v14M31 13v6"/>
+    </svg>
+    <strong>XR<span> MIX</span></strong>
+  </div>
+{/snippet}
+
+{#if ui.pairing}
+  <section class="pairing">
+    <form class="card" onsubmit={e=>{e.preventDefault(); void pair(code)}}>
+      {@render brand()}
+      <h1>Pair this console</h1>
+      <p>Enter the eight-digit code from the XR Mix server.</p>
+      <input placeholder="00000000" aria-label="Pairing code" required maxlength="8" inputmode="numeric" pattern="[0-9]{8}" bind:value={code}/>
+      <button class="primary">Connect</button>
+    </form>
+  </section>
+{:else}
+  <div class="console">
+    <header>
+      {@render brand()}
+      <nav aria-label="Workspace">
+        {#each tabs as tab}
+          <button class={[{ current: ui.page===tab.title }]} aria-label={tab.title} title={tab.title}
+            aria-current={ui.page===tab.title?'page':undefined} onclick={() => browse(tab.title)}>
+            <tab.icon size={17} strokeWidth={1.85}/>
+            <span class={[{ compact: ['Settings','Agents'].includes(tab.title) }]}>{tab.title}</span>
+            {#if tab.title==='Agents' && (mixer.armed || mixer.pending.length)}<b class="alert">{mixer.pending.length||'•'}</b>{/if}
+          </button>
+        {/each}
+      </nav>
+      <div class="tools">
+        {#if ui.page!=='Mixer'}
+          <button class="quick-master" aria-label="Master strip" onclick={()=>masterDialog?.showModal()}>LR</button>
+        {/if}
+        <button class="status" onclick={() => ui.page='Settings'} title="Connection diagnostics">
+          <i class={[{ warn: !ui.online || !mixer.connected }]}></i>
+          <span>{mixer.model || 'XR'}</span> {status}
+        </button>
+        <button class={['icon', { enabled: ui.locked }]} aria-label={ui.locked?'Unlock console':'Lock console'}
+          title={ui.locked?'Unlock console':'Lock console'} onclick={() => ui.locked=!ui.locked}>
+          {#if ui.locked}<LockKeyhole size={17}/>{:else}<LockKeyholeOpen size={17}/>{/if}
+        </button>
+      </div>
+    </header>
+
+    {#if ui.page==='Mixer'}
+      <section class="toolbar">
+        <div class="layers">
+          <Layers size={16}/>
+          {#each Object.keys(banks) as bank}
+            <button class={[{ chosen: ui.bank===bank }]} onclick={() => {ui.bank=bank;ui.send=0}}>{bank}</button>
+          {/each}
+          <button disabled={ui.locked} aria-label="Custom layer" title="Custom layer" onclick={()=>{
+            layerName=Object.hasOwn(ui.layers,ui.bank)?ui.bank:''
+            layer=layerName?[...rows]:[]
+            layerDialog?.showModal()
+          }}><Plus size={16}/></button>
+        </div>
+        <label class={['sends', { active: destination }]}>
+          <span>Sends on faders</span>
+          <div class="destination">
+            <ChevronsUpDown size={16}/>
+            <select aria-label="Sends on faders" disabled={!sendable} value={destination}
+              onchange={e=>ui.send=Number(e.currentTarget.value)}>
+              {#each destinations as id,n}<option value={n}>{name(id)}</option>{/each}
+            </select>
+            <ChevronDown size={14}/>
+          </div>
+        </label>
+      </section>
+    {/if}
+
+    <main>
+      {#if ui.page==='Mixer'}
+        {#key ui.bank}
+          <section aria-label="Channel strips" class="strips">
+            {#each rows.filter(id=>!destination || sources.includes(id)) as id}<Strip {id} send={destination}/>{/each}
+          </section>
+        {/key}
+      {:else}
+        {#key ui.page}
+          <div class="workspace">
+            {#if ui.page==='Channel'}<Channel/>
+            {:else if ui.page==='Analyzer'}<Analyzer/>
+            {:else if ui.page==='Routing'}<Routing/>
+            {:else if ui.page==='Effects' || ui.page==='USB'}<Rack/>
+            {:else}<Library/>{/if}
+          </div>
+        {/key}
+      {/if}
+      <aside class="master"><Strip id={destinations[destination]} master/></aside>
+    </main>
+
+    <footer>
+      <div class="groupbuttons">
+        <span>Mute groups</span>
+        {#each seq(4) as n}
+          {const path = $derived('/config/mute/'+n)}
+          <button class={[{ muted: number(path) }]} disabled={!writable() || !defined(path)} aria-label={'Mute group '+n}
+            aria-pressed={Boolean(number(path))} title={mixer.profile?.groups?.[n-1]} onclick={()=>toggle(path)}>{n}
+            {#if mixer.profile?.groups?.[n-1]}<span>{mixer.profile.groups[n-1]}</span>{/if}
+          </button>
+        {/each}
+      </div>
+      <button class={[{ enabled: solos.length }]} disabled={!writable() || !solos.length} aria-label="Clear solos"
+        title="Clear solos" onclick={()=>change(solos.map(path=>({path,value:0})))}>
+        <Headphones size={15}/><span>Clear solo</span>{#if solos.length}{solos.length}{/if}
+      </button>
+      <button class={[{ enabled: ui.fine }]} aria-label="Fine adjustment" title="Fine adjustment" aria-pressed={ui.fine} onclick={()=>ui.fine=!ui.fine}>
+        <MousePointer2 size={14}/><span>Fine</span>
+      </button>
+      <button class="peaks" onclick={()=>ui.peakReset++}>Reset peaks</button>
+      <button class="scope" onclick={()=>ui.page='Analyzer'} aria-label="Open real-time analyzer">
+        <div><Spectrum tiny/></div> RTA
+      </button>
+    </footer>
+  </div>
+  <dialog class="master-popup" bind:this={masterDialog}>
+    <button class="icon" aria-label="Close master strip" onclick={()=>masterDialog?.close()}><X size={15}/></button>
+    <Strip id="/lr" master/>
+  </dialog>
+  <dialog bind:this={layerDialog}>
+    <div class="row"><h2>Custom layer</h2><button class="icon" aria-label="Close" onclick={()=>layerDialog?.close()}><X size={17}/></button></div>
+    <p>Choose strips in display order. Layers are saved on this browser.</p>
+    <input placeholder="Layer name" maxlength="24" aria-label="Layer name" bind:value={layerName}/>
+    <div class="choices">
+      {#each strips.filter(id=>id!=='/lr') as id}
+        <button class={[{ enabled: layer.includes(id) }]} onclick={()=>layer=layer.includes(id)?layer.filter(v=>v!==id):[...layer,id]}>
+          {#if layer.includes(id)}{layer.indexOf(id)+1}. {/if}{name(id)}
+        </button>
+      {/each}
+    </div>
+    <div class="row">
+      {#if Object.hasOwn(ui.layers,layerName)}
+        <button onclick={()=>{delete ui.layers[layerName];ui.bank='1–8';persist();layerDialog?.close()}}>Delete layer</button>
+      {/if}
+      <button class="primary" onclick={save}>Save layer</button>
+    </div>
+  </dialog>
+{/if}
+{#if ui.message}
+  <button class={['toast', { fault: ui.fault }]} onclick={()=>ui.message=''}><Radio size={16}/>{ui.message}</button>
+{/if}

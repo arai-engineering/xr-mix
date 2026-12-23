@@ -1,0 +1,59 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.10
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal --component clippy,rustfmt
+          rustup override set 1.94.0
+      - name: Check and bundle the web console
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run check
+          bun run build
+      - name: Check Rust and test the driver
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          git diff --exit-code -- Cargo.lock web/bun.lock
+      - name: Browser integration
+        working-directory: web
+        run: |
+          bun x playwright install --with-deps chromium webkit
+          bun run test
+      - name: Build standalone console
+        run: cargo build --locked --release
+
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.10
+      - name: Check web dependencies
+        working-directory: web
+        run: bun audit --audit-level=high
+      - uses: taiki-e/install-action@cargo-audit
+      - name: Check Rust dependencies
+        run: cargo audit
