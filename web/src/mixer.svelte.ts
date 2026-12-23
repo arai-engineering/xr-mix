@@ -6,6 +6,7 @@ interface MixerState {
   connected: boolean
   armed: boolean
   model: string
+  mixer_ip: string | null
   firmware: string
   values: Values
   meters: Record<string, number[]>
@@ -18,7 +19,7 @@ interface MixerState {
 }
 
 const blank = (): MixerState => ({
-  demo: false, connected: false, armed: false, model: '', firmware: '',
+  demo: false, connected: false, armed: false, model: '', mixer_ip: null, firmware: '',
   values: {}, meters: {}, scenes: [], agents: [], viewers: [], activity: [], pending: []
 })
 
@@ -116,7 +117,10 @@ async function api(url: string, body?: object) {
   const res = await fetch('/api/' + url, body === undefined ? {cache:'no-store'} : {
     method:'POST', headers:{ 'Content-Type':'application/json' }, body: JSON.stringify(body)
   })
-  if (res.status === 401) ui.pairing = true
+  if (res.status === 401) {
+    ui.pairing = true
+    if (url === 'pair') throw new Error('Invalid or expired code. Request a new code in the terminal.')
+  }
   const data = await res.json()
   if (!res.ok) throw new Error(data.error ?? 'Request failed')
   return data
@@ -162,12 +166,11 @@ export async function connect() {
   }
 }
 export async function pair(code: string) {
-  try {
-    await api('pair',{code})
-    socket?.close()
-    socket = undefined
-    await connect()
-  } catch (error) { notify((error as Error).message,true) }
+  await api('pair',{code})
+  socket?.close()
+  socket = undefined
+  await connect()
+  if (ui.pairing) throw new Error('Could not open the session. Allow cookies for XR Mix and reload this page.')
 }
 export function writable() {
   return ui.online && !ui.locked && (mixer.demo || mixer.connected)

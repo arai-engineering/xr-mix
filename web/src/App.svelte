@@ -3,7 +3,7 @@
   import {
     AudioLines, SlidersVertical, ChartNoAxesColumn, Route, PanelsTopLeft, Save,
     LockKeyhole, LockKeyholeOpen, Bot, Settings2, Usb, Layers, ChevronsUpDown,
-    MousePointer2, Headphones, Plus, ChevronDown, X, Radio
+    MousePointer2, Headphones, Plus, ChevronDown, X, Radio, ArrowRight, Terminal
   } from '@lucide/svelte'
   import { mixer,ui,connect,pair,name,channels,returns,buses,dcas,effects,destinations,
     change,number,defined,seq,toggle,writable,sources,notify,pad,strips } from './mixer.svelte'
@@ -30,6 +30,8 @@
   let sendable = $derived(rows.some(id=>sources.includes(id)))
   let destination = $derived(ui.page==='Mixer' && sendable ? ui.send : 0)
   let code = $state('')
+  let pairError = $state('')
+  let connecting = $state(false)
   let status = $derived(!ui.online?'Reconnecting':mixer.demo?'Demo':mixer.connected?'Live':'Syncing')
   let solos = $derived(seq(32).map(n=>'/-stat/solosw/'+pad(n)).filter(path=>number(path)))
   let layerDialog=$state<HTMLDialogElement>()
@@ -75,6 +77,20 @@
     ui.page = page
     if (page==='Channel' && ui.detail==='Sends' && !sources.includes(ui.selected)) ui.detail='Config'
   }
+  async function submitPair(event: SubmitEvent) {
+    event.preventDefault()
+    if (connecting) return
+    connecting = true
+    pairError = ''
+    try {
+      await pair(code.replace(/\s/g, ''))
+      code = ''
+    } catch (error) {
+      pairError = error instanceof TypeError ? 'Cannot reach XR Mix. Check that the server is running.' : (error as Error).message
+    } finally {
+      connecting = false
+    }
+  }
 </script>
 
 {#snippet brand()}
@@ -88,12 +104,25 @@
 
 {#if ui.pairing}
   <section class="pairing">
-    <form class="card" onsubmit={e=>{e.preventDefault(); void pair(code)}}>
+    <form class="card" onsubmit={submitPair}>
       {@render brand()}
-      <h1>Pair this console</h1>
-      <p>Enter the eight-digit code from the XR Mix server.</p>
-      <input placeholder="00000000" aria-label="Pairing code" required maxlength="8" inputmode="numeric" pattern={'[0-9]{8}'} bind:value={code}/>
-      <button class="primary">Connect</button>
+      <div>
+        <h1>Pair this browser</h1>
+        <p id="pair-instructions">Enter the eight-digit code from the XR Mix terminal. It expires in five minutes.</p>
+      </div>
+      <input placeholder="0000 0000" aria-label="Pairing code" required inputmode="numeric" autocomplete="one-time-code"
+        pattern={'\\s*[0-9]{4}\\s*[0-9]{4}\\s*'} title="Enter eight digits with an optional space in the middle."
+        aria-describedby={pairError?'pair-error':'pair-instructions'} aria-invalid={Boolean(pairError)}
+        readonly={connecting} bind:value={code} oninput={()=>pairError=''}/>
+      {#if pairError}<p id="pair-error" role="alert">{pairError}</p>{/if}
+      <button class="primary" disabled={connecting}>
+        {connecting?'Connecting…':'Connect'}<ArrowRight size={17} aria-hidden="true"/>
+      </button>
+      <small><LockKeyhole size={14} aria-hidden="true"/> This browser can control the mixer for 30 days.</small>
+      <div class="pair-help">
+        <Terminal size={17} aria-hidden="true"/>
+        <p>Press <kbd>P</kbd> in the terminal dashboard for a new code. Without the dashboard, run <code>xr-mix pair</code> with the same <code>--home</code> as the server.</p>
+      </div>
     </form>
   </section>
 {:else}

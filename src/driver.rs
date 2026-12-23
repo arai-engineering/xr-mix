@@ -51,6 +51,7 @@ pub fn start(addr: Option<SocketAddr>, state: Shared) -> Driver {
                 // and a full read of the console. Never upload cached state.
                 if let Err(error) = Live::run(addr, &state, &active).await {
                     tracing::warn!(%error, "XR connection ended");
+                    state.write().await.connection_error = error.to_string();
                 }
                 active.send_replace(None);
                 {
@@ -97,7 +98,7 @@ fn meter(id: &str, data: &[u8]) -> Option<Vec<f32>> {
     )
 }
 
-fn message(path: &str, args: Vec<OscType>) -> Result<Vec<u8>> {
+pub(crate) fn message(path: &str, args: Vec<OscType>) -> Result<Vec<u8>> {
     Ok(encoder::encode(&OscPacket::Message(OscMessage {
         addr: path.into(),
         args,
@@ -134,7 +135,7 @@ async fn receive(socket: &UdpSocket) -> Result<OscMessage> {
     }
 }
 
-fn identity(args: &[OscType]) -> Result<(String, String)> {
+pub(crate) fn identity(args: &[OscType]) -> Result<(String, String)> {
     if let [
         OscType::String(_),
         OscType::String(_),
@@ -184,6 +185,7 @@ impl<'a> Live<'a> {
             s.demo = false;
             s.model = model;
             s.firmware = firmware;
+            s.connection_error.clear();
             s.connected = false;
             s.values.clear();
             s.meters.clear();

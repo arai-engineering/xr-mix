@@ -2,6 +2,7 @@ use crate::{State, Values};
 use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+use std::net::IpAddr;
 use std::sync::Mutex;
 
 pub struct Store(Mutex<Connection>);
@@ -79,10 +80,49 @@ impl Store {
     }
     pub fn pair(&self) -> Result<String> {
         let code = rand::random_range(10_000_000u32..100_000_000).to_string();
-        self.issue("code", "pair", &code, 300)?;
-        self.db()
-            .execute("INSERT OR REPLACE INTO settings VALUES ('attempts',0)", [])?;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO credentials VALUES (?1,'code','pair',unixepoch()+300)",
+            [digest(&code)],
+        )?;
+        tx.execute("INSERT OR REPLACE INTO settings VALUES ('attempts',0)", [])?;
+        tx.commit()?;
         Ok(code)
+    }
+    // Query the live row so the dashboard also notices use, lockout, revocation
+    // and replacement by a second local process. We never persist a cleartext code.
+    pub fn pair_seconds(&self, code: &str) -> Result<Option<u64>> {
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT expires-unixepoch() FROM credentials
+             WHERE kind='code' AND hash=?1 AND expires>unixepoch()
+             AND (SELECT value FROM settings WHERE key='attempts')<8",
+                [digest(code)],
+                |row| row.get::<_, u32>(0).map(u64::from),
+            )
+            .optional()?)
+    }
+    pub fn last_mixer(&self) -> Result<Option<IpAddr>> {
+        Self::read_last_mixer(&self.db())
+    }
+    pub fn read_last_mixer(db: &Connection) -> Result<Option<IpAddr>> {
+        let ip: Option<String> = db
+            .query_row(
+                "SELECT value FROM settings WHERE key='last_mixer'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(ip.map(|ip| ip.parse()).transpose()?)
+    }
+    pub fn remember_mixer(&self, ip: IpAddr) -> Result<()> {
+        self.db().execute(
+            "INSERT OR REPLACE INTO settings VALUES ('last_mixer',?1)",
+            [ip.to_string()],
+        )?;
+        Ok(())
     }
     pub fn exchange(&self, code: &str) -> Result<String> {
         {
@@ -177,6 +217,48 @@ impl Store {
                 && !s.viewers.contains(&p.agent)
                 && p.created.elapsed().as_secs() < 120
         });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn countdown_tracks_expiry_use_revocation_and_lockout() -> Result<()> {
+        let db = Store::new(Connection::open_in_memory()?)?;
+        let code = db.pair()?;
+        assert!(matches!(db.pair_seconds(&code)?, Some(1..=300)));
+        db.exchange(&code)?;
+        assert_eq!(db.pair_seconds(&code)?, None);
+        let code = db.pair()?;
+        db.db().execute(
+            "UPDATE credentials SET expires=unixepoch() WHERE kind='code'",
+            [],
+        )?;
+        assert_eq!(db.pair_seconds(&code)?, None);
+        let code = db.pair()?;
+        for _ in 0..8 {
+            assert!(db.exchange("wrong").is_err());
+        }
+        assert_eq!(db.pair_seconds(&code)?, None);
+        let renewed = db.pair()?;
+        assert!(db.pair_seconds(&renewed)?.is_some());
+        db.browsers_off()?;
+        assert_eq!(db.pair_seconds(&renewed)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn last_mixer_is_per_store() -> Result<()> {
+        let db = Store::new(Connection::open_in_memory()?)?;
+        assert_eq!(db.last_mixer()?, None);
+        for address in ["192.0.2.1", "::1"] {
+            let ip = address.parse()?;
+            db.remember_mixer(ip)?;
+            assert_eq!(db.last_mixer()?, Some(ip));
+        }
         Ok(())
     }
 }

@@ -16,9 +16,30 @@ cargo build --locked --release
 
 Open [the console](http://127.0.0.1:8787/). The simulation runs entirely in memory. It generates meter readings, accepts control changes and supports multiple browsers. No packets go to a mixer. Rebuild the frontend before compiling Rust after UI changes.
 
-## Connect a mixer
+## Start XR Mix
 
-Use a trusted private network. Keep the computer awake while controlling the mixer. Replace the documentation address below with the mixer's actual IP.
+On macOS, double-click **XR Mix.command** in the project folder after building. It starts the terminal dashboard and opens the local browser console. The launcher uses `.local` for private data and loads `.local/profile.json` if present. Running it again while the local server is open prints a fresh pairing code in a second window.
+
+To use the same setup from a shell, run these commands from the repository root. Omit the profile option if you haven't created one.
+
+```sh
+export XR_MIX_HOME="$PWD/.local"
+./target/release/xr-mix discover
+./target/release/xr-mix serve --profile .local/profile.json --open
+```
+
+Outside the launcher the default private directory is `~/.xr-mix`. Use the same `--home` or `XR_MIX_HOME` across commands for one mixer. Keep this directory private. It holds browser sessions, agent credentials, the last synchronized mixer IP, scenes and activity. Use separate directories for different rigs.
+
+### Find a mixer
+
+Use a trusted private network. Keep the computer awake while controlling the mixer. `discover` lists the address, model, firmware and name for each responding XR16 or XR16W. Use `discover --json` for scripts. Discovery sends read-only [X AIR identity requests](https://mediadl.musictribe.com/download/software/behringer/XAIR/X%20AIR%20Remote%20Control%20Protocol.pdf) to the broadcast addresses of active IPv4 networks and checks the last synchronized IP directly. Only devices that reply appear in the results.
+
+- `serve` searches automatically. A single compatible mixer connects automatically on first use or when it matches the last address. After a successful sync, XR Mix remembers the address for the next search.
+- `serve --choose` always shows the picker. Use **↑/↓** to select a mixer, **Enter** to connect, **R** to search again, **M** for manual IP entry or **Q** to quit. The picker also opens when there are multiple results, the address changed or nothing replied.
+- Some Wi-Fi networks filter broadcasts. Use **M** or `serve --mixer <IP>` to connect directly. You can also add a known address to a search with `discover --mixer <IP>`. A direct connection still checks the model. During a session the server retries only the selected address. Restart with `--choose` to change it.
+- `--no-tui`, redirected input or output, and `--mcp-only` use plain text. A search that needs a decision exits with instructions. For an unattended server set `--mixer` or `XR_MIXER` explicitly. The backup and setup commands always require an explicit address.
+
+For a direct connection and an initial backup, replace the example address with the actual mixer IP.
 
 ```sh
 export XR_MIXER=192.0.2.10
@@ -26,7 +47,20 @@ export XR_MIXER=192.0.2.10
 ./target/release/xr-mix serve
 ```
 
-Type the terminal's eight-digit code into the browser. Run `xr-mix pair` for another device. Codes expire after five minutes, eight attempts or one use. Run `xr-mix unpair` to revoke all browser sessions. XR Mix stores credentials, scenes and activity in a private directory under `~/.xr-mix`. Use the same `--home` or `XR_MIX_HOME` across commands for one mixer.
+### Terminal dashboard and browser pairing
+
+The dashboard shows the connection, browser URL, active browser tabs, live input and main meters, and MCP control status. At 80×24 all 16 inputs fit. Taller windows add bus meters and a spectrum display. **M** by a channel means its direct mute is on. A dash means no current meter reading.
+
+| Key | Action |
+| --- | --- |
+| **P** | Replace the pairing code and start a fresh five-minute countdown |
+| **H** | Hide or reveal the current code |
+| **O** | Open the local web console |
+| **Q** or **Ctrl+C** | Shut down XR Mix and return to the shell |
+
+Open [the console](http://127.0.0.1:8787/) and enter the eight digits shown in the terminal, with or without the space. Pairing grants control of the physical mixer, so share codes only with trusted operators. The code disappears after one use, five minutes, eight attempts or replacement. Paired browsers remember the session for up to 30 days across restarts. Clearing cookies, switching browser profiles or changing the browser hostname can require another code.
+
+With plain logs, run `xr-mix pair` in another terminal for a fresh code. Use `xr-mix unpair` to revoke all browser sessions. Use the same private directory as the running server. The simulator needs no pairing. To get a temporary MCP token for a demo, run `serve --demo --no-tui` or `serve --demo --mcp-only`.
 
 The server checks the model, subscribes to changes, reads current settings and renews meter subscriptions over UDP 10024. It does not apply a scene at startup. When a write cannot be verified it stops the batch and resynchronizes. Changes before the failure may already have taken effect. Never assume a disconnected screen reflects the output state.
 

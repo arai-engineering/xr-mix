@@ -12,8 +12,7 @@ fn bundle(root: &Path, path: &Path, output: &mut String) {
                 .to_string_lossy()
                 .replace('\\', "/");
             output.push_str(&format!(
-                "{name:?} => Some(include_bytes!({:?})),\n",
-                p.canonicalize().unwrap()
+                "{name:?} => Some(include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/web/dist/\", {name:?}))),\n",
             ));
         }
     }

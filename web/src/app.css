@@ -85,10 +85,20 @@ footer button{color:#bcc5cd;border-color:#373e46}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr));gap:13px}
 .controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(78px,1fr));gap:14px}
 .line button,.line select,.row select{max-width:100%}
-.pairing{height:100dvh;display:grid;place-items:center}
-.pairing form{width:min(380px,90%);gap:20px;padding:30px}
-.pairing input{font:500 22px var(--mono);letter-spacing:6px;text-align:center}
-.pairing .primary{min-height:44px}
+.pairing{min-height:100dvh;display:grid;place-items:center;padding:24px 16px;background:radial-gradient(ellipse at top,#19303088,transparent 65%)}
+.pairing form{width:min(412px,100%);gap:16px;padding:clamp(20px,6vw,32px);box-shadow:0 12px 45px #0004}
+.pairing .brand{margin-bottom:8px}
+.pairing h1{margin-bottom:8px}
+.pairing input:not([type=range]){width:100%;height:62px;font:500 clamp(20px,6.6vw,27px) var(--mono);letter-spacing:.22em;text-indent:.22em;text-align:center}
+.pairing input::placeholder{color:#697582}
+.pairing input[aria-invalid=true]{border-color:#ff9599}
+.pairing [role=alert]{color:#ffacaf;margin-top:-6px}
+.pairing .primary{min-height:46px;font-size:14px}
+.pairing small,.pair-help{display:flex;align-items:flex-start;gap:8px;line-height:1.55}
+.pairing small{justify-content:center}
+.pairing small svg,.pair-help svg{margin-top:2px}
+.pair-help{border-top:1px solid var(--line);padding-top:16px;color:var(--cyan)}
+.pair-help kbd{font:500 12px var(--mono);padding:1px 5px;color:#e4e9ef;border:1px solid #525e6b;border-radius:4px;background:#303842}
 dialog{max-width:min(660px,94%);max-height:90dvh;box-shadow:0 24px 70px #0009}
 dialog::backdrop{background:#07090bad}
 dialog>*+*{margin-top:16px}

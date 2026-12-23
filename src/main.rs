@@ -1,10 +1,13 @@
 mod control;
+mod dashboard;
+mod discovery;
 mod driver;
 mod mcp;
 mod params;
 mod server;
 mod setup;
 mod store;
+mod terminal;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -12,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    io::{self, IsTerminal},
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
@@ -41,6 +45,9 @@ pub struct Profile {
 pub struct State {
     pub demo: bool,
     pub connected: bool,
+    pub mixer_ip: Option<IpAddr>,
+    #[serde(skip)]
+    pub connection_error: String,
     pub model: String,
     pub firmware: String,
     pub epoch: u64,
@@ -64,6 +71,7 @@ pub struct App {
     driver: Arc<driver::Driver>,
     db: Arc<Store>,
     serial: Arc<Mutex<()>>,
+    clients: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl App {
@@ -72,6 +80,7 @@ impl App {
         let mut initial = State {
             profile,
             demo: addr.is_none(),
+            mixer_ip: addr.map(|a| a.ip()),
             ..Default::default()
         };
         db.refresh(&mut initial)?;
@@ -82,6 +91,7 @@ impl App {
             driver,
             db: Arc::new(db),
             serial: Arc::default(),
+            clients: Arc::default(),
         })
     }
     async fn ready(&self) -> Result<()> {
@@ -118,15 +128,30 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// List compatible XR16 and XR16W mixers on this network without connecting.
+    Discover {
+        /// Check this IP as well as LAN broadcasts. Defaults to the last synchronized mixer.
+        #[arg(long, env = "XR_MIXER")]
+        mixer: Option<IpAddr>,
+        /// Emit a JSON array, including when there are no replies.
+        #[arg(long)]
+        json: bool,
+    },
     /// Start the console and the Streamable HTTP MCP endpoint.
     Serve {
-        #[arg(
-            long,
-            env = "XR_MIXER",
-            required_unless_present = "demo",
-            conflicts_with = "demo"
-        )]
+        /// Connect directly to this IP. Omit to discover mixers on the LAN.
+        #[arg(long, env = "XR_MIXER", conflicts_with = "demo")]
         mixer: Option<IpAddr>,
+        /// Always show the interactive mixer picker, even for one result.
+        #[arg(long, conflicts_with_all = ["demo", "mcp_only", "no_tui"])]
+        choose: bool,
+        /// Print plain logs instead of the interactive terminal dashboard.
+        #[arg(long)]
+        no_tui: bool,
+        /// Open the local console in the default browser on startup.
+        #[arg(long, conflicts_with = "mcp_only")]
+        open: bool,
+        /// Simulate a mixer without sending any network probes.
         #[arg(long)]
         demo: bool,
         #[arg(long)]
@@ -174,15 +199,57 @@ enum Action {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_target(false)
-        .with_writer(std::io::stderr)
-        .init();
     let cli = Cli::parse();
+    let interactive = matches!(
+        cli.action,
+        Action::Serve {
+            no_tui: false,
+            mcp_only: false,
+            ..
+        }
+    ) && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && !std::env::var("TERM").is_ok_and(|v| v == "dumb");
+    if !interactive {
+        tracing_subscriber::fmt()
+            .with_target(false)
+            .with_writer(std::io::stderr)
+            .init();
+    }
     let home = cli
         .home
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".xr-mix")))
         .context("Set --home")?;
+    if let Action::Discover { json, mixer } = cli.action {
+        let path = home.join("console.sqlite");
+        let preferred = if mixer.is_none() && path.is_file() {
+            let conn = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            Store::read_last_mixer(&conn)?
+        } else {
+            mixer
+        };
+        let found = discovery::scan(preferred).await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&found)?);
+        } else if found.is_empty() {
+            println!("No XR16 or XR16W replied. Check Wi-Fi or use serve --mixer <IP>.");
+        } else {
+            println!(
+                "{:<16}  {:<7}  {:<10}  NAME",
+                "ADDRESS", "MODEL", "FIRMWARE"
+            );
+            for m in found {
+                println!(
+                    "{:<16}  {:<7}  {:<10}  {}",
+                    m.ip, m.model, m.firmware, m.name
+                );
+            }
+        }
+        return Ok(());
+    }
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -216,6 +283,8 @@ async fn main() -> Result<()> {
     match cli.action {
         Action::Serve {
             mixer,
+            choose,
+            open,
             listen,
             profile,
             mcp_only,
@@ -229,8 +298,33 @@ async fn main() -> Result<()> {
             let profile = profile
                 .map(|f| -> Result<Profile> { Ok(serde_json::from_slice(&std::fs::read(f)?)?) })
                 .transpose()?;
-            let app = App::new(db, mixer.map(|ip| SocketAddr::new(ip, 10024)), profile)?;
-            server::serve(app, listen, mcp_only, &home, is_demo).await?;
+            ensure!(
+                !choose || interactive,
+                "--choose needs an interactive terminal"
+            );
+            let mut terminal = interactive.then(terminal::Screen::new).transpose()?;
+            let run = async {
+                let target = if !is_demo && (choose || mixer.is_none()) {
+                    let preferred = mixer.or(db.last_mixer()?);
+                    let Some(ip) = terminal::select(terminal.as_mut(), preferred, choose).await?
+                    else {
+                        return Ok(());
+                    };
+                    Some(ip)
+                } else {
+                    mixer
+                };
+                let app = App::new(db, target.map(|ip| SocketAddr::new(ip, 10024)), profile)?;
+                server::serve(app, listen, mcp_only, &home, terminal.as_mut(), open).await
+            };
+            if interactive {
+                tokio::select! {
+                    result = run => result?,
+                    _ = terminal::interrupted() => (),
+                }
+            } else {
+                run.await?;
+            }
         }
         Action::Pair => println!("Pairing code: {}", db.pair()?),
         Action::Unpair => db.browsers_off()?,

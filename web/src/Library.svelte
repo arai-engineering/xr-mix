@@ -195,6 +195,9 @@
     <section class="card">
       <h2>{mixer.model || 'Mixer'} · {mixer.firmware}</h2>
       <p>{mixer.demo?'Local simulation · no mixer connected':mixer.connected&&ui.online?'Connected':'Synchronizing with mixer'}</p>
+      {#if mixer.mixer_ip}
+        <p>Mixer IP <code>{mixer.mixer_ip}</code><br/>To switch mixers, start XR Mix with <code>serve --choose</code> next time.</p>
+      {/if}
       <code>{Object.keys(mixer.values).length} parameters · {Object.keys(mixer.meters).length} meter banks</code>
       <p>Drag vertically to adjust controls. Hold Shift or enable Fine for precise changes. Double-click to center a pan or set a fader to unity.</p>
       <div class="line">

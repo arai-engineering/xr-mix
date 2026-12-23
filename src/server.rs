@@ -1,4 +1,4 @@
-use crate::{Agent, App, State, mcp, store};
+use crate::{Agent, App, State, mcp, store, terminal};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -80,6 +80,15 @@ fn session(headers: &HeaderMap) -> Option<&str> {
 }
 
 async fn socket(mut socket: WebSocket, app: App, session_key: Option<String>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Browser<'a>(&'a AtomicUsize);
+    impl Drop for Browser<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    app.clients.fetch_add(1, Ordering::Relaxed);
+    let _browser = Browser(&app.clients);
     let mut last = State::default();
     let mut last_meta = Value::Null;
     let mut ticks = tokio::time::interval(Duration::from_millis(50));
@@ -276,22 +285,64 @@ pub async fn serve(
     listen: SocketAddr,
     mcp_only: bool,
     home: &Path,
-    demo: bool,
+    screen: Option<&mut terminal::Screen>,
+    open: bool,
 ) -> Result<()> {
     ensure!(
         mcp_only || asset("index.html").is_some(),
         "Build web/dist before compiling the server, or use --mcp-only"
     );
+    // Bind before issuing credentials. A duplicate launch must not replace the
+    // pairing code displayed by the running instance.
+    let demo = app.state.read().await.demo;
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("Cannot listen at {listen}. Is XR Mix already running?"))?;
+    let listen = listener.local_addr()?;
     let tls = !listen.ip().is_loopback();
     let local = SocketAddr::from(([127, 0, 0, 1], listen.port()));
-    let loopback = tls.then(|| router(app.clone(), local, mcp_only, demo));
+    let lan = if tls {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let cfg = axum_server::tls_rustls::RustlsConfig::from_pem_file(
+            home.join("server.pem"),
+            home.join("server.key"),
+        )
+        .await
+        .context("Missing or invalid TLS identity. Run xr-mix cert <LAN-IP>")?;
+        let local_listener = tokio::net::TcpListener::bind(local).await?;
+        Some((
+            cfg,
+            local_listener,
+            router(app.clone(), local, mcp_only, demo),
+        ))
+    } else {
+        None
+    };
     let router = router(app.clone(), listen, mcp_only, demo);
-    if demo {
-        let token = store::secret();
-        app.db.issue("agent", "Demo", &token, 86400)?;
-        println!("Ephemeral MCP token: {token}");
-    } else if !mcp_only {
-        println!("One-time browser pairing code (5 min): {}", app.db.pair()?);
+    let code = if !demo && !mcp_only {
+        Some(app.db.pair()?)
+    } else {
+        None
+    };
+    if screen.is_none() {
+        if demo {
+            let token = store::secret();
+            app.db.issue("agent", "Demo", &token, 86400)?;
+            println!("Ephemeral MCP token: {token}");
+        } else if let Some(code) = &code {
+            println!("One-time browser pairing code (5 min): {code}");
+        }
+        println!(
+            "XR Mix {}://{listen}{}",
+            if tls { "https" } else { "http" },
+            if mcp_only { "/mcp" } else { "/" }
+        );
+        if tls {
+            println!("Local access http://{local}");
+        }
+        if open && let Err(e) = terminal::open_browser(listen) {
+            eprintln!("Could not open browser: {e}");
+        }
     }
     if mcp_only {
         let terminal = app.clone();
@@ -315,11 +366,19 @@ pub async fn serve(
             }
         });
     }
-    tokio::spawn(async move {
+    let refresh = async {
+        let mut remembered = false;
         let mut epoch = 0;
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let mut s = app.state.write().await;
+            if !remembered
+                && s.connected
+                && let Some(ip) = s.mixer_ip
+            {
+                app.db.remember_mixer(ip)?;
+                remembered = true;
+            }
             if s.epoch != epoch || !s.connected {
                 epoch = s.epoch;
                 s.pending.clear();
@@ -331,30 +390,30 @@ pub async fn serve(
                 tracing::error!(%e,"Session refresh failed");
             }
         }
-    });
-    println!(
-        "XR Mix {}://{listen}{}",
-        if tls { "https" } else { "http" },
-        if mcp_only { "/mcp" } else { "/" }
-    );
-    if tls {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let cfg = axum_server::tls_rustls::RustlsConfig::from_pem_file(
-            home.join("server.pem"),
-            home.join("server.key"),
-        )
-        .await
-        .context("Missing or invalid TLS identity. Run xr-mix cert <LAN-IP>")?;
-        let listener = tokio::net::TcpListener::bind(local).await?;
-        println!("Local access http://{local}");
-        tokio::select! {
-            result=axum_server::bind_rustls(listen,cfg).serve(router.into_make_service())=>result?,
-            result=axum::serve(listener,loopback.unwrap())=>result?,
+    };
+    let serve = async {
+        if let Some((cfg, local_listener, loopback)) = lan {
+            let server = axum_server::from_tcp_rustls(listener.into_std()?, cfg)?;
+            tokio::select! {
+                result=server.serve(router.into_make_service())=>result?,
+                result=axum::serve(local_listener,loopback)=>result?,
+            }
+        } else {
+            axum::serve(listener, router).await?;
         }
-    } else {
-        axum::serve(tokio::net::TcpListener::bind(listen).await?, router).await?;
+        Ok(())
+    };
+    let dashboard = async {
+        match screen {
+            Some(screen) => terminal::monitor(screen, &app, listen, code, open).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        result = serve => result,
+        result = refresh => result,
+        result = dashboard => result,
     }
-    Ok(())
 }
 
 #[cfg(test)]

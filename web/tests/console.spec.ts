@@ -143,22 +143,37 @@ test('Set a precise fader level and check studio tools',async({page})=>{
   await expect(page.getByRole('button',{name:'Replace sends'})).toBeDisabled()
 })
 
-test('Pairing accepts eight digits and connects', async ({page})=>{
+test('Pairing accepts grouped terminal codes and recovers from expired codes', async ({page},info)=>{
   let paired = false
+  const attempts:string[] = []
   await page.route('**/api/state', async route=>{
-    if(!paired) await route.fulfill({status:401,json:{error:'Pair this device'}})
-    else await route.continue()
+    if(!paired) return route.fulfill({status:401,json:{error:'Pair this device'}})
+    const state = await (await route.fetch()).json()
+    await route.fulfill({json:{...state,demo:false,mixer_ip:'192.0.2.10'}})
   })
   await page.route('**/api/pair', async route=>{
-    paired = route.request().postDataJSON().code === '12345678'
+    const {code} = route.request().postDataJSON()
+    attempts.push(code)
+    paired = code === '12345678'
     await route.fulfill({status:paired?200:401,json:{}})
   })
   await page.goto('/')
   const field=page.getByLabel('Pairing code')
+  await expect(page.getByText('xr-mix pair',{exact:true})).toBeVisible()
+  await page.screenshot({path:info.outputPath('pairing.png')})
   await field.fill('12')
   await button(page,'Connect').click()
   await expect(field).toBeVisible()
-  await field.fill('12345678')
+  expect(attempts).toEqual([])
+  await field.fill('12345679')
   await button(page,'Connect').click()
+  await expect(page.getByRole('alert')).toContainText('Invalid or expired')
+  await field.fill('1234 5678')
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await field.press('Enter')
   await expect(button(page,'Mute Kick')).toBeEnabled()
+  expect(attempts).toEqual(['12345679','12345678'])
+  await button(page,'Settings').click()
+  await expect(page.getByText('192.0.2.10',{exact:true})).toBeVisible()
+  await expect(page.getByText('serve --choose',{exact:true})).toBeVisible()
 })
