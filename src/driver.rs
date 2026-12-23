@@ -1,6 +1,6 @@
 //! A single owner of the X AIR socket. The console sends GET responses,
 //! unsolicited /xremote changes and meter blobs to the same ephemeral port.
-use crate::{Change, State, params};
+use crate::{Change, State, params, store::Permit};
 use anyhow::{Context, Result, bail, ensure};
 use rosc::{OscMessage, OscPacket, OscType, decoder, encoder};
 use serde_json::{Value, json};
@@ -16,7 +16,37 @@ type Session = Option<mpsc::Sender<Batch>>;
 
 struct Batch {
     changes: Vec<Change>,
+    permit: Option<Permit>,
     result: oneshot::Sender<Result<()>>,
+}
+
+// A stopped batch has a verified prefix and an unsent remainder. Unlike a
+// failed readback, losing permission does not invalidate the mixer session.
+#[derive(Debug)]
+pub(crate) struct Stopped {
+    pub applied: usize,
+    reason: anyhow::Error,
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Agent batch stopped ({} applied). {}",
+            self.applied, self.reason
+        )
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+fn check_write(permit: Option<&Permit>, applied: usize) -> Result<()> {
+    if let Some(permit) = permit {
+        permit
+            .check()
+            .map_err(|reason| Stopped { applied, reason })?;
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -24,6 +54,10 @@ pub struct Driver(watch::Receiver<Session>);
 
 impl Driver {
     pub async fn apply(&self, changes: Vec<Change>) -> Result<()> {
+        self.apply_checked(changes, None).await
+    }
+
+    pub async fn apply_checked(&self, changes: Vec<Change>, permit: Option<Permit>) -> Result<()> {
         // Each session owns a separate queue. Previously queued writes can
         // never be consumed by a new connection, even across a fast restart.
         let sender = self
@@ -36,7 +70,11 @@ impl Driver {
         }
         let (result, rx) = oneshot::channel();
         sender
-            .try_send(Batch { changes, result })
+            .try_send(Batch {
+                changes,
+                permit,
+                result,
+            })
             .map_err(|_| anyhow::anyhow!("Mixer offline or busy"))?;
         rx.await.context("Connection lost. Last write unverified")?
     }
@@ -253,8 +291,8 @@ impl<'a> Live<'a> {
                 }
                 Some(batch) = requests.recv(), if !syncing => {
                     if !batch.result.is_closed() {
-                        let result = live.apply(&batch.changes).await;
-                        let failed = result.is_err();
+                        let result = live.apply(&batch.changes, batch.permit.as_ref()).await;
+                        let failed = result.as_ref().is_err_and(|e| !e.is::<Stopped>());
                         let _ = batch.result.send(result);
                         if failed {
                             bail!("Mixer write could not be verified, resyncing")
@@ -363,7 +401,7 @@ impl<'a> Live<'a> {
         Ok(None)
     }
 
-    async fn apply(&mut self, changes: &[Change]) -> Result<()> {
+    async fn apply(&mut self, changes: &[Change], permit: Option<&Permit>) -> Result<()> {
         for (i, c) in changes.iter().enumerate() {
             self.maintain().await?;
             let arg = params::encode(c)?;
@@ -378,9 +416,19 @@ impl<'a> Live<'a> {
                     "Unsupported FX parameter type"
                 );
             }
-            // A SET is never retried. Only issue GETs for its readback and
-            // keep processing unrelated traffic instead of consuming it as an ACK.
-            send(&self.socket, &c.path, vec![arg]).await?;
+            // Check after any wait for a writable socket. WouldBlock means no
+            // packet was sent. Never resend a SET that reached the socket.
+            let packet = message(&c.path, vec![arg])?;
+            loop {
+                self.socket.writable().await?;
+                check_write(permit, i)?;
+                match self.socket.try_send(&packet) {
+                    Ok(_) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            // Always finish readback for an already transmitted write.
             self.verify(c)
                 .await
                 .with_context(|| format!("{} unverified after {i} successful changes", c.path))?;
@@ -797,6 +845,22 @@ fn demo_levels(s: &mut State, t: f32) {
     .collect();
 }
 
+async fn demo_batch(state: &Shared, changes: Vec<Change>, permit: Option<&Permit>) -> Result<()> {
+    let mut s = state.write().await;
+    for (i, change) in changes.into_iter().enumerate() {
+        if i > 0 && permit.is_some() {
+            // Simulated writes have no network round trip to let the operator
+            // intercede. Give disarm and revocation a chance between edits.
+            drop(s);
+            tokio::task::yield_now().await;
+            s = state.write().await;
+        }
+        check_write(permit, i)?;
+        demo_apply(&mut s.values, change);
+    }
+    Ok(())
+}
+
 async fn demo(state: Shared, active: watch::Sender<Session>) {
     let (tx, mut requests) = mpsc::channel::<Batch>(1);
     {
@@ -818,11 +882,8 @@ async fn demo(state: Shared, active: watch::Sender<Session>) {
             _ = active.closed() => break,
             Some(batch) = requests.recv() => {
                 if batch.result.is_closed() {continue;}
-                let mut s = state.write().await;
-                for change in batch.changes {
-                    demo_apply(&mut s.values,change);
-                }
-                let _ = batch.result.send(Ok(()));
+                let result = demo_batch(&state, batch.changes, batch.permit.as_ref()).await;
+                let _ = batch.result.send(result);
             }
             _ = tick.tick() => {
                 let elapsed = start.elapsed();
@@ -956,8 +1017,39 @@ mod tests {
         );
     }
 
+    fn agent_grant() -> Result<(Arc<crate::store::Store>, Permit)> {
+        let db = Arc::new(crate::store::Store::new(
+            rusqlite::Connection::open_in_memory()?,
+        )?);
+        db.issue("agent", "Bot", "secret", 900)?;
+        db.arm(true)?;
+        let permit = db.permit("Bot")?;
+        Ok((db, permit))
+    }
+
+    #[tokio::test]
+    async fn demo_revocation_stops_before_the_next_change() -> Result<()> {
+        let (db, permit) = agent_grant()?;
+        let state = Arc::new(RwLock::new(State {
+            connected: true,
+            values: demo_values(),
+            ..State::default()
+        }));
+        let changes = vec![set("/lr/mix/on", json!(0)), set("/lr/mix/on", json!(1))];
+        let (result, revoke) = tokio::join!(
+            biased;
+            demo_batch(&state, changes, Some(&permit)),
+            async { db.revoke("Bot") }
+        );
+        revoke?;
+        assert_eq!(result.unwrap_err().downcast::<Stopped>()?.applied, 1);
+        assert_eq!(state.read().await.values["/lr/mix/on"], 0);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn loopback_mixer_bootstraps_renews_and_drops_stale_session() -> Result<()> {
+        let (db, permit) = agent_grant()?;
         let socket = UdpSocket::bind("127.0.0.1:0").await?;
         let state = Arc::new(RwLock::new(State::default()));
         let mut driver = start(Some(socket.local_addr()?), state.clone());
@@ -998,6 +1090,13 @@ mod tests {
                         let (_, count) = BANKS.iter().find(|(k, _)| path.ends_with(k)).unwrap();
                         send(&socket, path, vec![OscType::Blob(blob(*count as u32))]).await?;
                     }
+                    "/lr/mix/on" if !msg.args.is_empty() => {
+                        // Withdraw permission after the first SET but before
+                        // readback. The second (unmute) must never be sent.
+                        assert_eq!(msg.args, vec![OscType::Int(0)]);
+                        db.arm(false)?;
+                        values.insert(msg.addr, json!(0));
+                    }
                     path if !msg.args.is_empty() => {
                         assert_eq!(path, "/ch/09/mix/fader");
                         writes += 1;
@@ -1035,6 +1134,15 @@ mod tests {
                 assert_eq!(s.model, "XR16W");
                 assert_eq!(s.meters["4"].len(), 100);
             }
+            let changes = vec![set("/lr/mix/on", json!(0)), set("/lr/mix/on", json!(1))];
+            let stopped = driver
+                .apply_checked(changes, Some(permit))
+                .await
+                .unwrap_err();
+            assert_eq!(stopped.downcast::<Stopped>()?.applied, 1);
+            assert_eq!(state.read().await.values["/lr/mix/on"], 0);
+            assert!(!driver.0.has_changed()?);
+            // The console can still edit immediately on this same session.
             driver.apply(vec![fader.clone()]).await?;
             driver.0.changed().await?;
             assert!(driver.apply(vec![fader]).await.is_err());
@@ -1100,7 +1208,7 @@ mod tests {
             set("/lr/mix/on", json!(1)),
         ];
         let (writes, result) = time::timeout(Duration::from_secs(3), async {
-            tokio::join!(fake, session.apply(&changes))
+            tokio::join!(fake, session.apply(&changes, None))
         })
         .await?;
         let writes = writes?;

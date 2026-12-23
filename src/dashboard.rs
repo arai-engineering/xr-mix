@@ -1,11 +1,14 @@
-//! Read-only view of the same mixer and browser sessions as the web console.
-use crate::State;
+//! Terminal view for MCP operators. Mixer data stays in the browser.
+use crate::{State, terminal::Supervisor};
 use ratatui::{
     Frame,
-    layout::{Constraint::Length, Layout, Margin, Rect},
+    layout::{
+        Constraint::{Fill, Length},
+        Layout, Margin, Rect,
+    },
     style::{Color, Stylize},
     text::{Line, Span},
-    widgets::{Block, BorderType, Sparkline},
+    widgets::{Block, BorderType, Clear, Paragraph, Wrap},
 };
 use std::{
     net::{IpAddr, SocketAddr},
@@ -23,6 +26,9 @@ const TRACK: Color = Color::Indexed(239);
 const RED: Color = Color::Indexed(210);
 
 pub struct Dashboard<'a> {
+    pub view: &'a Supervisor,
+    pub mcp_only: bool,
+    pub demo_token: Option<&'a str>,
     pub state: &'a State,
     pub listen: SocketAddr,
     pub mixer: Option<IpAddr>,
@@ -38,9 +44,9 @@ fn clean(value: &str) -> String {
     value
         .chars()
         .filter(|c| {
-            !c.is_control() && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            !c.is_control() && !matches!(*c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
-        .take(160)
+        .take(320)
         .collect()
 }
 
@@ -101,9 +107,6 @@ fn header(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
 }
 
 fn pairing(d: &Dashboard<'_>) -> Line<'static> {
-    if d.state.demo {
-        return "Simulator · no code required".fg(DIM).into();
-    }
     let Some((code, seconds)) = d
         .code
         .filter(|(code, t)| *t > 0 && code.len() == 8 && code.bytes().all(|c| c.is_ascii_digit()))
@@ -139,23 +142,47 @@ fn urls(d: &Dashboard<'_>) -> (String, Option<String>) {
     }
 }
 
-fn access(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
+fn addresses(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
+    let (local, lan) = urls(d);
+    let compact = area.height < 4 || area.width < 66;
+    if d.state.demo || d.mcp_only || compact {
+        let mut lines = Vec::new();
+        if let Some(token) = d.demo_token.filter(|_| d.state.demo) {
+            let text = if d.hidden {
+                "H  Reveal demo token".into()
+            } else {
+                clean(token)
+            };
+            lines.push(Line::from(text.fg(AMBER)));
+        } else if !d.mcp_only {
+            lines.push(pairing(d));
+        }
+        let suffix = if d.mcp_only { "mcp" } else { "" };
+        lines.push(Line::from(format!("{local}{suffix}").fg(TEXT)));
+        if let Some(lan) = lan {
+            lines.push(Line::from(format!("{lan}{suffix}").fg(TEAL)));
+        }
+        let area = if compact {
+            area
+        } else {
+            panel(
+                frame,
+                area,
+                if d.mcp_only {
+                    "MCP ENDPOINT"
+                } else {
+                    "SIMULATION"
+                },
+                "".into(),
+            )
+        };
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
     let [left, right] = columns(area);
-    let title = if d.state.demo {
-        "SIMULATION"
-    } else {
-        "PAIRING CODE"
-    };
-    let tag = if d.code.is_some() && !d.state.demo {
-        " Single use "
-    } else {
-        ""
-    };
-    let code = panel(frame, left, title, tag.fg(DIM));
-    frame.render_widget(pairing(d).centered(), code);
-    let hint = if d.state.demo {
-        "No mixer traffic"
-    } else if d.code.is_none() {
+    let tag = if d.code.is_some() { " Single use " } else { "" };
+    let code = panel(frame, left, "PAIRING CODE", tag.fg(DIM));
+    let hint = if d.code.is_none() {
         "Current sessions stay active"
     } else if d.hidden {
         "Press H to reveal"
@@ -163,8 +190,8 @@ fn access(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
         "Enter in a new browser"
     };
     frame.render_widget(
-        Line::from(hint.fg(DIM)).centered(),
-        code.rows().nth(1).unwrap(),
+        Paragraph::new(vec![pairing(d), Line::from(hint.fg(DIM))]).centered(),
+        code,
     );
     let console = panel(
         frame,
@@ -172,306 +199,447 @@ fn access(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
         "WEB CONSOLE",
         format!(" Browsers {} ", d.clients).fg(DIM),
     );
-    let (local, lan) = urls(d);
-    frame.render_widget(local.fg(TEXT).bold(), console);
+    let access = lan.map_or_else(|| "Local access only".fg(DIM), |url| url.fg(TEAL));
     frame.render_widget(
-        lan.map_or_else(|| "Local access only".fg(DIM), |url| url.fg(TEAL)),
-        console.rows().nth(1).unwrap(),
+        Paragraph::new(vec![Line::from(local.fg(TEXT).bold()), access.into()]),
+        console,
     );
 }
 
-// The front end uses the same -60 … 0 dBFS range. Never display a missing
-// meter as a muted channel or a measured silence.
-fn meter(frame: &mut Frame, row: Rect, s: &State, index: usize) {
-    let sample = s
-        .meters
-        .get("1")
-        .filter(|_| s.connected)
-        .and_then(|v| v.get(index))
-        .filter(|db| db.is_finite())
-        .copied();
-    let value = match sample {
-        Some(db) if db <= -128. => "−∞".into(),
-        Some(db) => format!("{db:.1}"),
-        None => "—".into(),
-    };
-    let tint = |db: f32| {
-        if db >= -0.1 {
-            RED
-        } else if db >= -12. {
-            AMBER
-        } else {
-            TEAL
-        }
-    };
-    let width = row.width.saturating_sub(7);
-    let db = sample.unwrap_or(-128.);
-    let count = (((db + 60.) / 60.).clamp(0., 1.) * f32::from(width)).round() as u16;
-    for x in 0..width {
-        let level = -60. + 60. * f32::from(x + 1) / f32::from(width);
-        let (glyph, color) = if x < count {
-            ("▌", tint(level.min(db)))
-        } else {
-            ("·", TRACK)
-        };
-        frame.buffer_mut()[(row.x + x, row.y)]
-            .set_symbol(glyph)
-            .set_fg(color);
-    }
-    frame.render_widget(
-        Line::from(value.fg(if db >= -12. { tint(db) } else { DIM })).right_aligned(),
-        row,
-    );
+fn countdown(seconds: u64) -> String {
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn strips(frame: &mut Frame, area: Rect, s: &State, buses: bool) {
-    let (title, offset, first, count) = if buses {
-        ("BUSES", 26, 1, 3)
+fn permissions(frame: &mut Frame, row: Rect, d: &Dashboard<'_>, now: i64) {
+    let remaining = d.state.arm_until.saturating_sub(now);
+    let armed = d.state.armed && remaining > 0;
+    let status = if armed {
+        format!(" ARMED {} ", countdown(remaining as u64))
+            .fg(BG)
+            .bg(AMBER)
     } else {
-        ("INPUTS", 0, 1, 8)
+        " DISARMED ".fg(BG).bg(TEAL)
     };
-    for (side, col) in columns(area).into_iter().enumerate() {
-        let start = first + side * count;
-        let heading = format!("{title}  {start:02}–{:02}", start + count - 1);
-        let inner = panel(frame, col, &heading, " dBFS ".fg(DIM));
-        let label_width = (inner.width / 3).clamp(8, 15);
-        for (i, row) in inner.rows().enumerate() {
-            let n = start + i;
-            let path = if buses {
-                format!("/bus/{n}")
-            } else {
-                format!("/ch/{n:02}")
-            };
-            let get = |key: &str| {
-                s.values
-                    .get(&format!("{path}/{key}"))
-                    .filter(|_| s.connected)
-            };
-            let name = get("config/name")
-                .and_then(|v| v.as_str())
-                .map(clean)
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| {
-                    if buses {
-                        format!("Bus {n}")
-                    } else {
-                        format!("CH {n:02}")
-                    }
-                });
-            let indicator = match get("mix/on").and_then(|v| v.as_i64()) {
-                Some(0) => "M".fg(RED).bold(),
-                Some(1) => "·".fg(DIM),
-                _ => "?".fg(DIM),
-            };
-            let label = Line::from(vec![
-                format!("{n:02} ").fg(DIM),
-                indicator,
-                " ".into(),
-                name.fg(TEXT),
-            ]);
-            frame.render_widget(
-                label,
-                Rect {
-                    width: 5 + label_width,
-                    ..row
-                },
-            );
-            let pad = 6 + label_width;
-            meter(
-                frame,
-                Rect {
-                    x: row.x + pad,
-                    width: row.width - pad,
-                    ..row
-                },
-                s,
-                offset + n - 1,
-            );
-        }
-    }
-}
-
-fn main_lr(frame: &mut Frame, area: Rect, s: &State) {
-    let status = match s
-        .values
-        .get("/lr/mix/on")
-        .filter(|_| s.connected)
-        .and_then(|v| v.as_i64())
-    {
-        Some(0) => " MUTED ".fg(BG).bg(RED).bold(),
-        Some(1) => " ON ".fg(BG).bg(TEAL).bold(),
-        _ => " — ".fg(DIM),
-    };
-    let inner = panel(frame, area, "MAIN LR", status);
-    for (i, row) in inner.rows().enumerate() {
-        frame.render_widget(["L", "R"][i].fg(TEXT).bold(), row);
-        meter(
-            frame,
-            Rect {
-                x: row.x + 3,
-                width: row.width - 3,
-                ..row
-            },
-            s,
-            36 + i,
+    let mut line = Line::from(vec![" MCP ".fg(TEXT).bold(), status.bold()]);
+    if row.width >= 56 {
+        let count = d.state.access.iter().filter(|a| !a.read_only).count();
+        line.push_span(
+            format!(
+                "  {count} control · {} read-only",
+                d.state.access.len() - count
+            )
+            .fg(DIM),
         );
     }
+    frame.render_widget(line, row);
+    let stop = match row.width {
+        0..=29 => " X ",
+        30..=65 => " X DISARM ",
+        _ => " X  EMERGENCY DISARM ",
+    };
+    frame.render_widget(Line::from(stop.fg(BG).bg(RED).bold()).right_aligned(), row);
 }
 
-fn spectrum(frame: &mut Frame, area: Rect, s: &State) {
+fn tabs(frame: &mut Frame, row: Rect, d: &Dashboard<'_>) {
+    let count = d.state.pending.len();
+    let mut line = Line::default();
+    let names = if row.width >= 47 {
+        ["Approvals", "Agents", "Activity"]
+    } else {
+        ["Req", "IDs", "Log"]
+    };
+    for (i, title) in names.into_iter().enumerate() {
+        let suffix = if i == 0 && count > 0 {
+            format!(" ({count})")
+        } else {
+            String::new()
+        };
+        let color = if i == 0 && count > 0 { AMBER } else { TEAL };
+        let tab = format!(" {} {title}{suffix} ", i + 1);
+        line.push_span(if d.view.tab == i {
+            tab.fg(BG).bg(color).bold()
+        } else if i == 0 && count > 0 {
+            tab.fg(AMBER).bold()
+        } else {
+            tab.fg(DIM)
+        });
+    }
+    frame.render_widget(line, row);
+    if row.width >= 66 {
+        frame.render_widget(Line::from("Tab  Next view ".fg(DIM)).right_aligned(), row);
+    }
+}
+
+fn activity(frame: &mut Frame, area: Rect, d: &Dashboard<'_>, first: usize) {
+    let s = d.state;
+    let heading = if d.view.tab == 2 {
+        "ACTIVITY"
+    } else {
+        "RECENT ACTIVITY"
+    };
+    let tag = if s.mcp_activity.is_empty() {
+        String::new()
+    } else {
+        format!(" {} / {}   Newest first ", first + 1, s.mcp_activity.len())
+    };
+    let inner = panel(frame, area, heading, tag.fg(DIM));
+    if s.mcp_activity.is_empty() {
+        frame.render_widget("Waiting for agent activity".fg(DIM), inner);
+        return;
+    }
+    let lines = s
+        .mcp_activity
+        .iter()
+        .skip(first)
+        .take(inner.height.into())
+        .map(|message| {
+            let message = clean(message);
+            match message.split_once(" UTC  ") {
+                Some((time, body)) => {
+                    let mut line = Line::from(format!("{time} UTC  ").fg(DIM));
+                    let (event, outcome) = body.rsplit_once(" · ").unwrap_or((body, ""));
+                    let color = match outcome {
+                        "succeeded" => TEAL,
+                        "pending" => AMBER,
+                        "failed" => RED,
+                        _ => {
+                            line.push_span(body.to_owned().fg(TEXT));
+                            return line;
+                        }
+                    };
+                    line.push_span(event.to_owned().fg(TEXT));
+                    line.push_span(format!(" · {outcome}").fg(color));
+                    line
+                }
+                None => Line::from(message.fg(TEXT)),
+            }
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn approvals(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
+    let s = d.state;
+    let Some(proposal) = s.pending.get(d.view.request) else {
+        let [empty, recent] = Layout::vertical([Length(4), Fill(1)]).areas(area);
+        let empty = panel(frame, empty, "APPROVALS", "".into());
+        let hint = if empty.width < 58 {
+            "Waiting for guarded changes."
+        } else if s.access.is_empty() {
+            "Use xr-mix agent NAME --read-only to register an observer."
+        } else {
+            "Guarded edits appear here for up to two minutes."
+        };
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from("No pending requests".fg(TEXT).bold()),
+                Line::from(hint.fg(DIM)),
+            ]),
+            empty,
+        );
+        if recent.height >= 3 {
+            activity(frame, recent, d, 0);
+        }
+        return;
+    };
+    let ttl = proposal.seconds_left();
+    let title = format!("REQUEST  {} / {}", d.view.request + 1, s.pending.len());
     let inner = panel(
         frame,
         area,
-        "SPECTRUM   20 Hz – 20 kHz",
-        " −84 … 0 dBFS ".fg(DIM),
+        &title,
+        format!(" {} left ", countdown(ttl)).fg(if ttl <= 30 { RED } else { AMBER }),
     );
-    let Some(bins) = s.meters.get("4").filter(|v| s.connected && !v.is_empty()) else {
+    let [summary, changes] = Layout::vertical([Length(1), Fill(1)]).areas(inner);
+    let stale = !proposal.current(s);
+    let mut source = Line::default();
+    if stale {
+        source.push_span(" STALE ".bg(RED).fg(BG).bold());
+    }
+    source.push_span(
+        format!(
+            " Change {} / {}   ",
+            d.view.change + 1,
+            proposal.changes.len()
+        )
+        .fg(DIM),
+    );
+    source.push_span(clean(&proposal.agent).fg(TEAL).bold());
+    if source.width() + 26 < usize::from(summary.width) {
+        source.push_span("   Original → Requested".fg(DIM));
+    }
+    frame.render_widget(source, summary);
+    let lines = proposal
+        .changes
+        .iter()
+        .skip(d.view.change)
+        .take(changes.height.into())
+        .map(|change| {
+            let old = proposal.before.get(&change.path);
+            let is_stale = s.values.get(&change.path) != old;
+            let before = old
+                .map(|v| clean(&v.to_string()))
+                .unwrap_or_else(|| "—".into());
+            Line::from(vec![
+                if is_stale {
+                    "! ".fg(RED).bold()
+                } else {
+                    "  ".into()
+                },
+                format!(
+                    "{:<width$}  ",
+                    clean(&change.path),
+                    width = if changes.width < 52 { 0 } else { 25 }
+                )
+                .fg(TEXT),
+                before.fg(DIM),
+                "  →  ".fg(TEAL),
+                clean(&change.value.to_string())
+                    .fg(if is_stale { RED } else { AMBER })
+                    .bold(),
+            ])
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), changes);
+}
+
+fn relative(seconds: i64) -> String {
+    match seconds {
+        86400.. => format!("{}d {}h", seconds / 86400, seconds / 3600 % 24),
+        3600.. => format!("{}h {}m", seconds / 3600, seconds / 60 % 60),
+        60.. => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!("{}s", seconds.max(0)),
+    }
+}
+
+fn agents(frame: &mut Frame, area: Rect, d: &Dashboard<'_>, now: i64) {
+    let agents = &d.state.access;
+    let inner = panel(frame, area, "AGENTS", format!(" {} ", agents.len()).fg(DIM));
+    if agents.is_empty() {
         frame.render_widget(
-            Line::from("Waiting for spectrum data".fg(DIM)).centered(),
+            Paragraph::new(vec![
+                Line::from("No active agents".fg(TEXT).bold()),
+                Line::from(
+                    "Run xr-mix agent NAME --read-only in another terminal with the same --home."
+                        .fg(DIM),
+                ),
+            ])
+            .wrap(Wrap { trim: true }),
             inner,
         );
         return;
+    }
+    let [labels, table] = Layout::vertical([Length(1), Fill(1)]).areas(inner);
+    let small = inner.width < 57;
+    let row_height = if small { 2 } else { 1 };
+    let visible = usize::from(table.height / row_height);
+    let start = (d.view.agent + 1).saturating_sub(visible);
+    let label = if small {
+        "Role  /  Expires  /  Last seen"
+    } else {
+        "  Role         Expires in   Last seen      Agent"
     };
-    let width = usize::from(inner.width);
-    let bars = (0..width)
-        .map(|x| {
-            let start = x * bins.len() / width;
-            let end = ((x + 1) * bins.len() / width).max(start + 1);
-            let peak = bins[start..end].iter().copied().fold(-84.0, f32::max);
-            (peak + 84.).min(84.) as u64
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(Sparkline::default().data(bars).max(84).fg(TEAL), inner);
+    frame.render_widget(label.fg(DIM), labels);
+    let mut rows = table.rows();
+    for (index, a) in agents.iter().enumerate().skip(start).take(visible) {
+        let selected = index == d.view.agent;
+        let role = if a.read_only { "Read-only" } else { "Control" };
+        let ttl = a.expires.saturating_sub(now);
+        let expiry = if ttl > 0 {
+            relative(ttl)
+        } else {
+            "Expired".into()
+        };
+        let seen = a
+            .last_seen
+            .map(|t| {
+                if small {
+                    relative(now.saturating_sub(t))
+                } else {
+                    format!("{} ago", relative(now.saturating_sub(t)))
+                }
+            })
+            .unwrap_or_else(|| "Never".into());
+        let cursor = if selected {
+            "▸ ".fg(TEAL)
+        } else {
+            "  ".into()
+        };
+        let name = clean(&a.name);
+        let mut line = Line::from(cursor);
+        if small {
+            line.push_span(name.as_str().fg(TEXT));
+            frame.render_widget(line, rows.next().unwrap());
+            line = Line::default();
+        }
+        let role = if small {
+            format!("{role}  ")
+        } else {
+            format!("{role:<12} ")
+        };
+        line.push_span(role.fg(if a.read_only { DIM } else { TEAL }));
+        let expiry = if small {
+            format!("{expiry}  ")
+        } else {
+            format!("{expiry:<11} ")
+        };
+        line.push_span(expiry.fg(if ttl < 3600 { AMBER } else { TEXT }));
+        line.push_span(format!("{seen:<14} ").fg(DIM));
+        if !small {
+            line.push_span(name.as_str().fg(TEXT));
+        }
+        frame.render_widget(
+            if selected {
+                line.bg(TRACK).bold()
+            } else {
+                line
+            },
+            rows.next().unwrap(),
+        );
+    }
 }
 
-fn shortcuts(d: &Dashboard<'_>) -> Line<'static> {
-    let mut keys = Line::default();
-    let mut action = |key: &'static str, text: &'static str| {
-        keys.push_span(key.fg(BG).bg(DIM).bold());
-        keys.push_span(text.fg(TEXT));
+fn help(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
+    let [info, actions, keys_row] = Layout::vertical([Length(1), Length(1), Length(1)]).areas(area);
+    if d.view.busy || !d.notice.is_empty() {
+        let notice = if d.view.busy {
+            "Processing…   X to disarm now".into()
+        } else {
+            clean(d.notice)
+        };
+        frame.render_widget(Line::from(notice.fg(AMBER)).left_aligned(), info);
+    } else if !d.mcp_only && info.width >= 36 {
+        let (local, lan) = urls(d);
+        let mut endpoint = Line::from(vec!["MCP  ".fg(DIM), format!("{local}mcp").fg(TEXT)]);
+        if let Some(url) = lan
+            && endpoint.width() + url.len() + 6 <= usize::from(info.width)
+        {
+            endpoint.push_span(format!("   {url}mcp").fg(TEAL));
+        }
+        frame.render_widget(endpoint.centered(), info);
+    }
+    if area.width < 66 {
+        let context = match d.view.tab {
+            0 if !d.state.pending.is_empty() => "A Approve  R Reject  ←→ Req  ↑↓",
+            1 if !d.state.access.is_empty() => "V Revoke  ↑↓ Select",
+            2 => "↑↓ Scroll",
+            _ => "1–3 Select view",
+        };
+        let keys = if d.mcp_only {
+            if d.demo_token.is_some() {
+                "W Arm  H Token  Q Quit"
+            } else {
+                "W Arm  Q Quit"
+            }
+        } else if d.state.demo {
+            "W Arm  H Token  O Open  Q Quit"
+        } else {
+            "W Arm  P Code  H Mask  O Open  Q"
+        };
+        frame.render_widget(context.fg(TEAL), actions);
+        frame.render_widget(keys.fg(TEXT), keys_row);
+        return;
+    }
+    let action = match d.view.tab {
+        0 if !d.state.pending.is_empty() => {
+            "A Approve   R Reject   ←→ Request   ↑↓ PgUp PgDn Changes"
+        }
+        1 if !d.state.access.is_empty() => "V Revoke   ↑↓ Select agent",
+        2 => "↑↓ PgUp PgDn Scroll activity",
+        _ => "1–3 Select view",
     };
-    if !d.state.demo {
-        action(" P ", " New code   ");
+    frame.render_widget(Line::from(action.fg(TEAL)).centered(), actions);
+    let mut shortcuts = String::from("W Arm 15m   Q Quit");
+    if d.demo_token.is_some() {
+        shortcuts.push_str(if d.hidden {
+            "   H Show token"
+        } else {
+            "   H Hide token"
+        });
+    } else if !d.mcp_only {
+        shortcuts.push_str("   P New code");
         if d.code.is_some() {
-            action(
-                " H ",
-                if d.hidden {
-                    " Show code   "
-                } else {
-                    " Hide code   "
-                },
-            );
+            shortcuts.push_str(if d.hidden { "   H Show" } else { "   H Hide" });
         }
     }
-    action(" O ", " Open console   ");
-    action(" Q ", " Quit");
-    keys.centered()
+    if !d.mcp_only {
+        shortcuts.push_str("   O Open console");
+    }
+    frame.render_widget(Line::from(shortcuts.fg(TEXT)).centered(), keys_row);
 }
 
-fn compact(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
-    let (local, lan) = urls(d);
-    let mut rows = area.rows();
-    if area.height >= 4 {
-        header(frame, rows.next().unwrap(), d);
-    }
-    let Some(bottom) = rows.next_back() else {
-        return;
-    };
-    let keys = if area.width >= 60 {
-        shortcuts(d)
-    } else if d.state.demo {
-        "O Open  Q Quit".fg(DIM).into()
+fn confirm(frame: &mut Frame, area: Rect, message: &str) {
+    let dialog = area.centered(Length(68), Length(9));
+    frame.render_widget(Clear, dialog);
+    let block = Block::bordered()
+        .title(" CONFIRM ACTION ".fg(AMBER).bold())
+        .border_type(BorderType::Rounded)
+        .border_style(AMBER)
+        .bg(PANEL);
+    let inner = block.inner(dialog).inner(Margin::new(1, 0));
+    frame.render_widget(block, dialog);
+    let [text, action] = Layout::vertical([Fill(1), Length(1)]).areas(inner);
+    frame.render_widget(
+        Paragraph::new(clean(message).fg(TEXT)).wrap(Wrap { trim: true }),
+        text,
+    );
+    let help = if action.width >= 39 {
+        "Enter Confirm    Esc Cancel    X Disarm"
     } else {
-        "P Code  H Mask  O Open  Q Quit".fg(DIM).into()
+        "Enter Confirm  Esc Cancel"
     };
-    frame.render_widget(keys, bottom);
-    let Some(row) = rows.next() else { return };
-    frame.render_widget(pairing(d), row);
-    if let Some(row) = rows.next() {
-        frame.render_widget(local.fg(TEXT), row);
-    }
-    if let Some(url) = lan
-        && let Some(row) = rows.next()
-    {
-        frame.render_widget(url.fg(TEAL), row);
-    }
-    if let Some(row) = rows.next() {
-        frame.render_widget(clean(d.notice).fg(AMBER), row);
-    }
-    if let Some(row) = rows.next()
-        && bottom.y - row.y >= 4
-        && area.width >= 24
-    {
-        main_lr(frame, Rect { height: 4, ..row }, d.state);
-    }
+    frame.render_widget(help.fg(AMBER).bold(), action);
 }
 
-/// Prefer pairing and connection details on small screens. At 80×24 all
-/// inputs and the main bus fit. Larger screens also show buses and RTA.
 pub fn draw(frame: &mut Frame, d: &Dashboard<'_>) {
     let area = frame.area();
     frame.render_widget(Block::default().bg(BG).fg(TEXT), area);
-    if area.width < 66 || area.height < 22 {
-        return compact(frame, area, d);
-    }
-    let area = area.inner(Margin::new(if area.width > 100 { 2 } else { 1 }, 0));
-    let header_height = if area.height >= 23 { 2 } else { 1 };
-    let bus_height = if area.height >= 28 { 5 } else { 0 };
-    let extra = area.height - header_height - 4 - 10 - bus_height - 4 - 3;
-    let graph_height = if extra >= 5 { extra.min(14) } else { 0 };
-    let [
-        head,
-        pair,
-        inputs,
-        buses,
-        main,
-        graph,
-        _,
-        summary,
-        notice,
-        keys,
-    ] = Layout::vertical([
-        Length(header_height),
-        Length(4),
-        Length(10),
-        Length(bus_height),
-        Length(4),
-        Length(graph_height),
-        Length(extra - graph_height),
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let area = area.inner(Margin::new(u16::from(area.width > 58), 0));
+    let tiny = area.height < 14 || area.width < 32;
+    let head_h = u16::from(area.height >= 6);
+    let access_h = if tiny {
+        area.height.saturating_sub(4).min(3)
+    } else if area.width >= 66 {
+        4
+    } else {
+        3
+    };
+    let [head, status, access, tabs_row, body, foot] = Layout::vertical([
+        Length(head_h),
         Length(1),
-        Length(1),
-        Length(1),
+        Length(access_h),
+        Length(u16::from(!tiny)),
+        Fill(1),
+        Length(if tiny { 1 } else { 3 }),
     ])
     .areas(area);
-    let s = d.state;
     header(frame, head, d);
-    access(frame, pair, d);
-    strips(frame, inputs, s, false);
-    if bus_height > 0 {
-        strips(frame, buses, s, true);
+    permissions(frame, status, d, now);
+    addresses(frame, access, d);
+    if tiny {
+        frame.render_widget("Expand terminal for MCP review".fg(AMBER), body);
+        frame.render_widget("Q Quit".fg(DIM), foot);
+    } else {
+        tabs(frame, tabs_row, d);
+        match d.view.tab {
+            0 => approvals(frame, body, d),
+            1 => agents(frame, body, d, now),
+            _ => activity(frame, body, d, d.view.activity),
+        }
+        help(frame, foot, d);
     }
-    main_lr(frame, main, s);
-    if graph_height > 0 {
-        spectrum(frame, graph, s);
+    if let Some(message) = &d.view.confirm {
+        confirm(
+            frame,
+            Rect {
+                y: access.y,
+                height: area.bottom().saturating_sub(access.y),
+                ..area
+            },
+            &message.message,
+        );
     }
-    let stats = Line::from(vec![
-        format!("{} settings   {} scenes   ", s.values.len(), s.scenes.len()).fg(DIM),
-        if s.armed {
-            "MCP armed".fg(AMBER).bold()
-        } else {
-            "MCP disarmed".fg(DIM)
-        },
-        format!("   {} pending", s.pending.len()).fg(if s.pending.is_empty() {
-            DIM
-        } else {
-            AMBER
-        }),
-    ]);
-    frame.render_widget(stats.centered(), summary);
-    if !d.notice.is_empty() {
-        frame.render_widget(Line::from(clean(d.notice).fg(AMBER)).centered(), notice);
-    }
-    frame.render_widget(shortcuts(d), keys);
 }
 
 #[cfg(test)]
@@ -480,9 +648,12 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
     use serde_json::json;
 
-    fn view(s: &State) -> Dashboard<'_> {
+    fn view<'a>(s: &'a State, supervisor: &'a Supervisor) -> Dashboard<'a> {
         Dashboard {
             state: s,
+            view: supervisor,
+            mcp_only: false,
+            demo_token: None,
             listen: "127.0.0.1:8787".parse().unwrap(),
             mixer: Some("192.0.2.10".parse().unwrap()),
             code: Some(("12345678", 207)),
@@ -506,24 +677,17 @@ mod tests {
     }
 
     #[test]
-    fn standard_size_shows_pairing_levels_and_status() {
-        let mut s = State {
+    fn supervision_and_pairing_survive_resizing() {
+        let state = State {
             connected: true,
             model: "XR16W".into(),
             firmware: "1.22".into(),
-            ..State::default()
+            mcp_activity: vec!["10:20:30 UTC  Voice\u{1b}\n\u{202e} get_channel".into()],
+            ..Default::default()
         };
-        s.values.insert("/lr/mix/on".into(), json!(0));
-        s.values
-            .insert("/ch/01/config/name".into(), json!("\u{1b}Vocal\u{202e}\n"));
-        s.values.insert("/ch/01/mix/on".into(), json!(0));
-        let mut levels = vec![-128.; 40];
-        levels[0] = -12.5;
-        levels[15] = -20.5;
-        levels[36] = -17.8;
-        levels[37] = -21.6;
-        s.meters.insert("1".into(), levels);
-        let page = screen(80, 24, &view(&s));
+        let v = Supervisor::default();
+        let mut d = view(&state, &v);
+        let page = screen(80, 24, &d);
         for expected in [
             "LIVE",
             "XR16W",
@@ -532,35 +696,24 @@ mod tests {
             "01:02:03",
             "http://127.0.0.1:8787/",
             "Browsers 2",
-            "01 M Vocal",
-            "-12.5",
-            "-20.5",
-            "-17.8",
-            "-21.6",
-            "MUTED",
-            "Quit",
+            "No pending requests",
+            "Voice get_channel",
+            "EMERGENCY DISARM",
+            "W Arm",
+            "Q Quit",
         ] {
             assert!(page.contains(expected), "{expected} missing\n{page}");
         }
         assert!(!page.contains(['\u{1b}', '\u{202e}']));
-        s.connected = false;
-        let offline = screen(80, 24, &view(&s));
-        assert!(!offline.contains("-17.8") && !offline.contains("MUTED"));
-    }
-
-    #[test]
-    fn masks_or_removes_digits_on_resize_and_in_demo() {
-        let s = State::default();
-        let mut d = view(&s);
+        assert!(!page.contains("dBFS"));
         d.listen = "192.0.2.42:8787".parse().unwrap();
         for (w, h) in [
             (1, 1),
             (24, 3),
             (46, 10),
-            (65, 21),
+            (56, 21),
             (66, 22),
             (80, 24),
-            (90, 28),
             (132, 40),
         ] {
             d.hidden = true;
@@ -572,28 +725,78 @@ mod tests {
                     "{hidden}"
                 );
             }
-            d.hidden = false;
-            if w >= 24 {
-                assert!(screen(w, h, &d).contains("1234 5678"));
-            }
         }
         d.code = None;
         assert!(screen(80, 24, &d).contains("New pairing code"));
-        let mut demo = State {
-            connected: true,
+    }
+
+    #[test]
+    fn mcp_only_shows_endpoint_and_masks_demo_token_even_with_a_prompt() {
+        let state = State {
             demo: true,
             ..Default::default()
         };
-        demo.meters.insert("4".into(), vec![-24.; 100]);
-        for w in [66, 120] {
-            let page = screen(w, 40, &view(&demo));
-            assert!(
-                page.contains("DEMO")
-                    && page.contains("BUSES")
-                    && page.contains("SPECTRUM")
-                    && !page.contains("1234"),
-                "{page}"
-            );
+        let mut v = Supervisor::default();
+        v.ask("Arm agent writes?".into(), json!({"action":"arm"}));
+        let mut d = view(&state, &v);
+        d.mcp_only = true;
+        d.demo_token = Some("dummy-token");
+        d.hidden = true;
+        let page = screen(80, 24, &d);
+        assert!(page.contains("http://127.0.0.1:8787/mcp"));
+        assert!(
+            !page.contains("dummy-token")
+                && !page.contains("1234 5678")
+                && !page.contains("Open console")
+        );
+        assert!(
+            page.contains("Arm agent writes?")
+                && page.contains("Enter Confirm")
+                && page.contains("EMERGENCY DISARM")
+        );
+        d.hidden = false;
+        assert!(screen(80, 24, &d).contains("dummy-token"));
+    }
+
+    #[tokio::test]
+    async fn proposal_diff_and_permissions_follow_the_real_queue() {
+        let app = crate::test_app().await;
+        app.db.issue("agent", "studio", "secret", 300).unwrap();
+        app.db.arm(true).unwrap();
+        let path = "/headamp/01/gain";
+        app.command(
+            app.db.identify("secret"),
+            json!({"action":"set","changes":[{"path":path,"value":0.35}]}),
+        )
+        .await
+        .unwrap();
+        let mut state = app.state.write().await;
+        let mut v = Supervisor::default();
+        let page = screen(80, 24, &view(&state, &v));
+        for expected in [
+            "REQUEST",
+            "studio",
+            path,
+            "→",
+            "0.35",
+            "ARMED",
+            "A Approve",
+            "R Reject",
+        ] {
+            assert!(page.contains(expected), "{expected} missing\n{page}");
         }
+        state.values.remove(path);
+        assert!(screen(80, 24, &view(&state, &v)).contains("STALE"));
+        v.tab = 1;
+        let agents = screen(80, 24, &view(&state, &v));
+        for expected in ["studio", "Control", "Expires in", "Last seen", "V Revoke"] {
+            assert!(agents.contains(expected), "{expected} missing\n{agents}");
+        }
+        assert!(!agents.contains("secret"));
+        v.tab = 2;
+        state.mcp_activity = vec!["recent activity".into(), "older activity".into()];
+        v.activity = 1;
+        let history = screen(80, 24, &view(&state, &v));
+        assert!(history.contains("older activity") && !history.contains("recent activity"));
     }
 }

@@ -4,8 +4,11 @@ use crate::{Agent, App, Change, State, Values};
 use axum::{Router, extract::Request, http::StatusCode, routing::any};
 use rmcp::{
     ServerHandler,
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig},
+    handler::server::{tool::ToolCallContext, wrapper::Parameters},
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
+        ServerCapabilities, ServerConfig,
+    },
     tool, tool_handler, tool_router,
     transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -22,7 +25,7 @@ pub fn router(app: App) -> Router {
     Router::new().route(
         "/mcp",
         any(move |req: Request| async move {
-            let Some(Agent(agent)) = req.extensions().get::<Agent>().cloned() else {
+            let Some(agent) = req.extensions().get::<Agent>().cloned() else {
                 return Err(StatusCode::UNAUTHORIZED);
             };
             let config = StreamableHttpServerConfig::default()
@@ -48,11 +51,47 @@ pub fn router(app: App) -> Router {
 #[derive(Clone)]
 struct Mixer {
     app: App,
-    agent: String,
+    agent: Agent,
 }
 
 #[tool_handler]
 impl ServerHandler for Mixer {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<CallToolResponse, rmcp::ErrorData> {
+        let tools = Self::tool_router();
+        // Only record registered names. Requests, responses and errors can all
+        // contain user data or secrets, even in an unrecognized tool name.
+        let name = tools
+            .get(&request.name)
+            .map_or("unknown tool", |tool| tool.name.as_ref());
+        let result = tools
+            .call(ToolCallContext::new(self, request, context))
+            .await;
+        let outcome = match &result {
+            Err(_) => "failed",
+            Ok(CallToolResponse::Complete(reply)) if reply.is_error == Some(true) => "failed",
+            Ok(CallToolResponse::Complete(reply))
+                if reply
+                    .structured_content
+                    .as_ref()
+                    .is_some_and(|v| v.get("pending").is_some()) =>
+            {
+                "pending"
+            }
+            Ok(CallToolResponse::Complete(_)) => "succeeded",
+            Ok(_) => "pending",
+        };
+        if let Err(error) = self.app.db.tool_activity(&self.agent, name, outcome) {
+            // An audit failure cannot undo an edit. Return the original result
+            // so the caller doesn't retry a successful write.
+            tracing::error!(%error, "Could not record MCP tool activity");
+        }
+        result
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("xr-mix", env!("CARGO_PKG_VERSION")))
@@ -759,6 +798,37 @@ mod tests {
 
     async fn call(router: &Router, name: &str, args: Value) -> Value {
         rpc(router, "tools/call", json!({"name":name,"arguments":args})).await
+    }
+
+    #[tokio::test]
+    async fn audit_tracks_reads_failures_and_pending_writes_without_request_data() {
+        let app = crate::test_app().await;
+        app.db.issue("agent", "studio", "test-token", 300).unwrap();
+        let api =
+            crate::server::router(app.clone(), "127.0.0.1:8787".parse().unwrap(), true, false);
+        call(&api, "get_spectrum", json!({})).await;
+        let denied = call(&api, "save_scene", json!({"name":"private argument"})).await;
+        assert_eq!(denied["isError"], true);
+        app.db.arm(true).unwrap();
+        let changes = json!({"changes":[{"path":"/headamp/01/gain","value":0.1}]});
+        let proposal = call(&api, "apply_changes", changes).await;
+        let id = proposal["structuredContent"]["pending"].as_str().unwrap();
+
+        let mut state = State::default();
+        app.db.refresh(&mut state).unwrap();
+        assert!(
+            state
+                .access
+                .iter()
+                .any(|a| a.name == "studio" && a.last_seen.is_some())
+        );
+        let events = state.activity.join("\n");
+        assert!(events.contains("studio · get_spectrum · succeeded"));
+        assert!(events.contains("studio · save_scene · failed"));
+        assert!(events.contains("studio · apply_changes · pending"));
+        for secret in ["test-token", "private argument", id] {
+            assert!(!events.contains(secret));
+        }
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@ use crate::{
 use anyhow::{Result, bail};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::{
+    collections::VecDeque,
     net::{IpAddr, SocketAddr},
     process::Stdio,
     sync::atomic::Ordering,
@@ -122,38 +123,241 @@ pub fn open_browser(listen: SocketAddr) -> std::io::Result<()> {
     Ok(())
 }
 
+pub struct Confirmation {
+    pub message: String,
+    command: serde_json::Value,
+    created: Instant,
+}
+
+#[derive(Default)]
+pub struct Supervisor {
+    pub tab: usize,
+    pub request: usize,
+    pub change: usize,
+    pub agent: usize,
+    pub activity: usize,
+    pub confirm: Option<Confirmation>,
+    pub busy: bool,
+    selected: Option<String>,
+}
+
+impl Supervisor {
+    fn cancel(&mut self) {
+        self.confirm = None;
+    }
+
+    fn sync(&mut self, s: &crate::State) {
+        if let Some(selected) = &self.selected {
+            if let Some(index) = s.pending.iter().position(|p| &p.id == selected) {
+                self.request = index;
+            } else {
+                self.change = 0;
+            }
+        }
+        self.request = self.request.min(s.pending.len().saturating_sub(1));
+        self.selected = s.pending.get(self.request).map(|p| p.id.clone());
+        self.agent = self.agent.min(s.access.len().saturating_sub(1));
+        self.activity = self.activity.min(s.mcp_activity.len().saturating_sub(1));
+        if let Some(dialog) = &self.confirm {
+            let cmd = &dialog.command;
+            let valid = match cmd["action"].as_str() {
+                Some("arm") => !s.armed && s.connected,
+                Some("revoke") => s.access.iter().any(|a| a.identity == cmd["identity"]),
+                Some("reject" | "approve") => {
+                    s.armed
+                        && s.pending
+                            .iter()
+                            .any(|p| p.id == cmd["id"] && p.seconds_left() > 0)
+                }
+                _ => false,
+            };
+            if !valid || dialog.created.elapsed() > Duration::from_secs(30) {
+                self.cancel();
+            }
+        }
+    }
+
+    pub(super) fn ask(&mut self, message: String, command: serde_json::Value) {
+        self.confirm = Some(Confirmation {
+            message,
+            command,
+            created: Instant::now(),
+        });
+    }
+
+    // Bind decisions to a proposal ID or credential at review time. List rows
+    // can move while a browser operator or the expiry timer updates the queue.
+    fn input(
+        &mut self,
+        k: KeyCode,
+        s: &crate::State,
+        page: usize,
+    ) -> Result<Option<serde_json::Value>> {
+        use KeyCode::*;
+        use serde_json::json;
+        if k == Char('x') {
+            self.cancel();
+            return Ok(Some(json!({"action":"disarm"})));
+        }
+        if self.confirm.is_some() {
+            if k == Esc {
+                self.cancel();
+            }
+            if k == Enter {
+                return Ok(self.confirm.take().map(|dialog| dialog.command));
+            }
+            return Ok(None);
+        }
+        match k {
+            Tab => self.tab = (self.tab + 1) % 3,
+            BackTab => self.tab = (self.tab + 2) % 3,
+            Char(c @ '1'..='3') => self.tab = (c as u8 - b'1') as usize,
+            Char('w') => {
+                anyhow::ensure!(
+                    !self.busy && !s.armed,
+                    "Disarm first to start a new session"
+                );
+                anyhow::ensure!(s.connected, "Mixer is offline");
+                self.ask("Allow all control agents to edit the mix for 15 minutes? Routine edits apply immediately.".to_owned(),json!({"action":"arm"}));
+            }
+            Char('a' | 'r') if self.tab == 0 && !self.busy => {
+                let Some(p) = s.pending.get(self.request) else {
+                    bail!("No pending requests")
+                };
+                let approve = k == Char('a');
+                if approve {
+                    anyhow::ensure!(
+                        s.armed && p.current(s),
+                        "Mixer changed or request expired. Reject and request a new edit."
+                    );
+                }
+                let verb = if approve { "Approve" } else { "Reject" };
+                let action = if approve { "approve" } else { "reject" };
+                self.ask(
+                    format!("{verb} all {} changes from {}?", p.changes.len(), p.agent),
+                    json!({"action":action,"id":p.id,"confirm":true}),
+                );
+            }
+            Char('v') if self.tab == 1 => {
+                let Some(a) = s.access.get(self.agent) else {
+                    bail!("No agent selected")
+                };
+                self.ask(
+                    format!(
+                        "Revoke access for {} and cancel their pending requests?",
+                        a.name
+                    ),
+                    json!({"action":"revoke","name":a.name,"identity":a.identity}),
+                );
+            }
+            Left | Right if self.tab == 0 && !s.pending.is_empty() => {
+                let n = s.pending.len();
+                self.request = (self.request + if k == Right { 1 } else { n - 1 }) % n;
+                self.selected = None;
+                self.change = 0;
+            }
+            Up | Down | PageUp | PageDown | Home | End => {
+                let (offset, len) = match self.tab {
+                    0 => (
+                        &mut self.change,
+                        s.pending.get(self.request).map_or(0, |p| p.changes.len()),
+                    ),
+                    1 => (&mut self.agent, s.access.len()),
+                    _ => (&mut self.activity, s.mcp_activity.len()),
+                };
+                let limit = len.saturating_sub(1);
+                *offset = match k {
+                    Up => offset.saturating_sub(1),
+                    Down => offset.saturating_add(1).min(limit),
+                    PageUp => offset.saturating_sub(page),
+                    PageDown => offset.saturating_add(page).min(limit),
+                    Home => 0,
+                    _ => limit,
+                };
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}
+
+async fn execute(app: App, body: serde_json::Value) -> Result<String> {
+    let action = body["action"].as_str().unwrap_or_default().to_owned();
+    let result = app.command(None, body).await?;
+    Ok(match action.as_str() {
+        "arm" => "Agent control enabled for 15 minutes".into(),
+        "disarm" => "Disarmed. Pending requests cleared. Sent changes remain in place.".into(),
+        "revoke" => "Agent access revoked".into(),
+        "approve" => format!("Applied and verified {} changes", result["applied"]),
+        _ => "Request rejected".into(),
+    })
+}
+
+// Keep a held navigation key from queuing seconds of input ahead of X.
+fn next_input(queue: &mut VecDeque<KeyCode>) -> Result<Option<KeyCode>> {
+    while let Some(k) = key()? {
+        if matches!(k, KeyCode::Char('x' | 'q')) {
+            queue.clear();
+            return Ok(Some(k));
+        }
+        if queue.len() < 32 {
+            queue.push_back(k);
+        }
+    }
+    Ok(queue.pop_front())
+}
+
 pub async fn monitor(
     screen: &mut Screen,
     app: &App,
     listen: SocketAddr,
     mut code: Option<String>,
     open: bool,
+    mcp_only: bool,
+    demo_token: Option<String>,
 ) -> Result<()> {
     let start = Instant::now();
-    let mut hidden = false;
+    let mut hidden = demo_token.is_some();
     let mut notice = if open && open_browser(listen).is_err() {
-        "Could not open browser. Use the URL above."
+        "Could not open browser. Use the URL above.".to_owned()
     } else {
-        ""
+        String::new()
     };
+    let mut view = Supervisor::default();
+    let mut keys = VecDeque::new();
+    let mut job: Option<tokio::task::JoinHandle<Result<String>>> = None;
     let mut message_at = start;
-    let mut ticks = tokio::time::interval(Duration::from_millis(80));
+    let mut ticks = tokio::time::interval(Duration::from_millis(70));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
-        if message_at.elapsed() > Duration::from_secs(4) {
-            notice = "";
+        if message_at.elapsed() > Duration::from_secs(5) {
+            notice.clear();
         }
-        let state = app.state.read().await;
-        let demo = state.demo;
+        if job.as_ref().is_some_and(|task| task.is_finished()) {
+            let outcome = job.take().unwrap().await?;
+            notice = outcome.unwrap_or_else(|e| e.to_string());
+            message_at = Instant::now();
+            view.busy = false;
+        }
         let seconds = code
             .as_deref()
             .map(|c| app.db.pair_seconds(c))
             .transpose()?
             .flatten();
         if seconds.is_none() && code.take().is_some() {
-            notice = "Code no longer active. Press P to pair another browser.";
+            notice = "Code no longer active. Press P to pair another browser.".to_owned();
             message_at = Instant::now();
+        }
+        let state = app.state.read().await;
+        view.sync(&state);
+        let token = demo_token
+            .as_deref()
+            .filter(|_| state.agents.iter().any(|a| a == "Demo"));
+        let size = screen.0.size()?;
+        let small = size.width < 32 || size.height < 14;
+        if small {
+            view.cancel();
         }
         screen.0.draw(|frame| {
             dashboard::draw(
@@ -162,6 +366,9 @@ pub async fn monitor(
                     state: &state,
                     listen,
                     mixer: state.mixer_ip,
+                    view: &view,
+                    mcp_only,
+                    demo_token: token,
                     code: code.as_deref().zip(seconds),
                     hidden,
                     uptime: start.elapsed(),
@@ -169,35 +376,62 @@ pub async fn monitor(
                     notice: if notice.is_empty() {
                         &state.connection_error
                     } else {
-                        notice
+                        &notice
                     },
                 },
             );
-            drop(state);
         })?;
-        match key()? {
-            Some(KeyCode::Char('q')) => return Ok(()),
-            Some(KeyCode::Char('p')) if !demo => {
-                code = Some(app.db.pair()?);
-                hidden = false;
-                notice = "New code ready. Previous codes have expired.";
+        let Some(k) = next_input(&mut keys)? else {
+            continue;
+        };
+        if k == KeyCode::Char('q') {
+            if state.armed {
+                app.db.arm(false)?;
             }
-            Some(KeyCode::Char('h')) if code.is_some() => {
-                hidden = !hidden;
-                notice = if hidden {
-                    "Pairing code hidden"
+            return Ok(());
+        }
+        if small && matches!(k, KeyCode::Char('a' | 'r' | 'w' | 'v')) {
+            continue;
+        }
+        let page = usize::from(size.height.saturating_sub(16).max(1));
+        let command = view.input(k, &state, page);
+        let demo = state.demo;
+        drop(state);
+        match command {
+            Ok(Some(body)) => {
+                if matches!(body["action"].as_str(), Some("approve" | "reject")) {
+                    // Verification may take seconds. Never block keyboard
+                    // processing, especially the emergency stop, on the driver.
+                    job = Some(tokio::spawn(execute(app.clone(), body)));
+                    view.busy = true;
                 } else {
-                    "Pairing code visible"
-                };
+                    notice = execute(app.clone(), body)
+                        .await
+                        .unwrap_or_else(|e| e.to_string());
+                }
             }
-            Some(KeyCode::Char('o')) => {
-                notice = if open_browser(listen).is_ok() {
-                    "Opening the console…"
-                } else {
-                    "Could not open browser. Use the URL above."
-                };
-            }
-            _ => continue,
+            Err(error) => notice = error.to_string(),
+            Ok(None) if view.confirm.is_some() => continue,
+            Ok(None) => match k {
+                KeyCode::Char('p') if !mcp_only && !demo => {
+                    code = Some(app.db.pair()?);
+                    hidden = false;
+                    notice = "New code ready. Previous codes have expired.".into();
+                }
+                KeyCode::Char('h') if code.is_some() || token.is_some() => {
+                    hidden = !hidden;
+                    notice.clear();
+                }
+                KeyCode::Char('o') if !mcp_only => {
+                    notice = if open_browser(listen).is_ok() {
+                        "Opening the console…"
+                    } else {
+                        "Could not open browser. Use the URL above."
+                    }
+                    .into();
+                }
+                _ => continue,
+            },
         }
         message_at = Instant::now();
     }
@@ -224,5 +458,103 @@ mod tests {
         assert_eq!(automatic(one, Some(a.ip)), Some(a.ip));
         assert_eq!(automatic(one, Some(b.ip)), None);
         assert_eq!(automatic(&[a.clone(), b], Some(a.ip)), None);
+    }
+
+    async fn setup() -> Result<App> {
+        let app = crate::test_app().await;
+        app.db.issue("agent", "studio", "token", 3600)?;
+        app.db.arm(true)?;
+        for value in [0.2, 0.5] {
+            app.command(
+                app.db.identify("token"),
+                serde_json::json!({
+                    "action":"set","changes":[{"path":"/headamp/01/gain","value":value}]
+                }),
+            )
+            .await?;
+        }
+        Ok(app)
+    }
+
+    #[tokio::test]
+    async fn emergency_disarm_wins_over_confirmation_and_busy_command_queue() -> Result<()> {
+        use KeyCode::{Char, Enter};
+        let app = setup().await?;
+        let auth = app.db.identify("token");
+        let grant = app.db.permit("studio")?;
+        let mut ui = Supervisor::default();
+        let state = app.state.read().await;
+        ui.sync(&state);
+        ui.input(Char('a'), &state, 6)?;
+        assert!(ui.confirm.is_some());
+        ui.busy = true;
+        let stop = ui.input(Char('x'), &state, 6)?.unwrap();
+        assert!(ui.confirm.is_none() && ui.input(Enter, &state, 6)?.is_none());
+        drop(state);
+        let lock = app.serial.lock().await;
+        tokio::time::timeout(Duration::from_secs(1), execute(app.clone(), stop)).await??;
+        let state = app.state.read().await;
+        assert!(state.pending.is_empty() && !state.armed);
+        drop(state);
+        drop(lock);
+        app.db.arm(true)?;
+        assert!(grant.check().is_err());
+        let old = app
+            .command(
+                auth,
+                serde_json::json!({"action":"set","changes":[{"path":"/lr/mix/on","value":0}]}),
+            )
+            .await;
+        assert!(old.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_tracks_request_ids_and_cancels_when_expired() -> Result<()> {
+        use KeyCode::{Char, Enter, Right};
+        let app = setup().await?;
+        let mut ui = Supervisor::default();
+        let mut state = app.state.write().await;
+        ui.sync(&state);
+        ui.input(Right, &state, 6)?;
+        ui.sync(&state);
+        let selected = state.pending[1].id.clone();
+        ui.input(Char('r'), &state, 6)?;
+        state.pending.remove(0);
+        ui.sync(&state);
+        assert_eq!(ui.request, 0);
+        let reject = ui.input(Enter, &state, 6)?.unwrap();
+        assert_eq!(reject["id"], selected);
+        ui.input(Char('a'), &state, 6)?;
+        state.pending[0].created -= Duration::from_secs(121);
+        app.db.refresh(&mut state)?;
+        assert!(state.pending.is_empty());
+        ui.sync(&state);
+        assert!(ui.confirm.is_none() && ui.input(Enter, &state, 6)?.is_none());
+        assert!(
+            state
+                .mcp_activity
+                .iter()
+                .any(|m| m.contains("request expired"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rotation_invalidates_requests_and_outstanding_revoke_dialog() -> Result<()> {
+        use KeyCode::{Char, Enter};
+        let app = setup().await?;
+        let mut ui = Supervisor::default();
+        let mut state = app.state.write().await;
+        ui.input(Char('2'), &state, 6)?;
+        ui.input(Char('v'), &state, 6)?;
+        let revoke = ui.input(Enter, &state, 6)?.unwrap();
+        app.db.issue("agent", "studio", "replacement", 3600)?;
+        app.db.refresh(&mut state)?;
+        assert!(state.pending.is_empty());
+        drop(state);
+        assert!(execute(app.clone(), revoke).await.is_err());
+        assert!(app.db.identify("replacement").is_some());
+        Ok(())
     }
 }

@@ -1,11 +1,43 @@
-use crate::{State, Values};
+use crate::{Agent, State, Values};
 use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub struct Store(Mutex<Connection>);
+
+#[derive(Clone)]
+pub struct Access {
+    pub name: String,
+    pub read_only: bool,
+    pub expires: i64,
+    pub last_seen: Option<i64>,
+    pub(crate) identity: String,
+}
+
+/// A capability tied to one credential and one arming interval. It stays
+/// local, including when a proposal is sent to browsers for review.
+#[derive(Clone)]
+pub struct Permit {
+    db: Arc<Store>,
+    pub(crate) agent: Agent,
+}
+
+impl Permit {
+    pub fn check(&self) -> Result<()> {
+        let valid: bool = self.db.db().query_row(
+            "SELECT EXISTS(SELECT 1 FROM credentials WHERE hash=?1 AND name=?2
+             AND kind='agent' AND expires>unixepoch()
+             AND (SELECT value FROM settings WHERE key='arm')>unixepoch()
+             AND (SELECT value FROM settings WHERE key='session')=?3)",
+            params![self.agent.identity, self.agent.name, self.agent.session],
+            |row| row.get(0),
+        )?;
+        ensure!(valid, "Agent control disarmed, expired or revoked");
+        Ok(())
+    }
+}
 
 fn digest(s: &str) -> String {
     format!("{:x}", Sha256::digest(s))
@@ -34,9 +66,20 @@ impl Store {
         db.execute_batch("
             CREATE TABLE IF NOT EXISTS scenes(name TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS credentials(hash TEXT PRIMARY KEY, kind TEXT, name TEXT, expires INTEGER, UNIQUE(kind,name));
-            CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, message TEXT);
+            CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, message TEXT, mcp INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value INTEGER);
         ")?;
+        // Preserve the combined activity feed on installations predating the supervisor.
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit') WHERE name='mcp')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            db.execute(
+                "ALTER TABLE audit ADD COLUMN mcp INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(Self(Mutex::new(db)))
     }
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -72,11 +115,67 @@ impl Store {
     }
     pub fn issue(&self, kind: &str, name: &str, token: &str, ttl: i64) -> Result<()> {
         name_ok(name)?;
-        self.db().execute(
-            "INSERT OR REPLACE INTO credentials VALUES (?1,?2,?3,unixepoch()+?4)",
-            params![digest(token), kind, name, ttl],
-        )?;
+        let agent = matches!(kind, "agent" | "viewer");
+        {
+            let mut db = self.db();
+            let tx = db.transaction()?;
+            if agent {
+                tx.execute(
+                    "DELETE FROM credentials WHERE kind IN ('agent','viewer') AND name=?1",
+                    [name],
+                )?;
+                tx.execute("DELETE FROM settings WHERE key='seen:'||?1", [name])?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO credentials VALUES (?1,?2,?3,unixepoch()+?4)",
+                params![digest(token), kind, name, ttl],
+            )?;
+            tx.commit()?;
+        }
+        if agent {
+            self.mcp_audit(&format!("Issued {kind} access to {name}"))?;
+        }
         Ok(())
+    }
+    pub fn identify(&self, token: &str) -> Option<Agent> {
+        let hash = digest(token);
+        self.db()
+            .query_row(
+                "SELECT name,coalesce((SELECT value FROM settings WHERE key='session'),0)
+             FROM credentials WHERE hash=?1 AND kind IN ('agent','viewer') AND expires>unixepoch()",
+                [&hash],
+                |r| {
+                    Ok(Agent {
+                        name: r.get(0)?,
+                        identity: hash.clone(),
+                        session: r.get(1)?,
+                    })
+                },
+            )
+            .ok()
+    }
+    pub fn permit(self: &Arc<Self>, name: &str) -> Result<Permit> {
+        let agent = self
+            .db()
+            .query_row(
+                "SELECT hash,(SELECT value FROM settings WHERE key='session') FROM credentials
+             WHERE name=?1 AND kind='agent' AND expires>unixepoch()
+             AND (SELECT value FROM settings WHERE key='arm')>unixepoch()",
+                [name],
+                |r| {
+                    Ok(Agent {
+                        name: name.to_owned(),
+                        identity: r.get(0)?,
+                        session: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Agent control is disarmed or read-only"))?;
+        Ok(Permit {
+            db: self.clone(),
+            agent,
+        })
     }
     pub fn pair(&self) -> Result<String> {
         let code = rand::random_range(10_000_000u32..100_000_000).to_string();
@@ -155,10 +254,21 @@ impl Store {
             .flatten()
     }
     pub fn revoke(&self, name: &str) -> Result<()> {
-        self.db().execute(
-            "DELETE FROM credentials WHERE kind IN ('agent','viewer') AND name=?1",
-            [name],
+        self.revoke_if(name, None)
+    }
+    pub fn revoke_if(&self, name: &str, identity: Option<&str>) -> Result<()> {
+        let removed = self.db().execute(
+            "DELETE FROM credentials WHERE kind IN ('agent','viewer') AND name=?1
+             AND (?2 IS NULL OR hash=?2)",
+            params![name, identity],
         )?;
+        ensure!(
+            removed > 0 || identity.is_none(),
+            "Agent access has changed"
+        );
+        if removed > 0 {
+            self.mcp_audit(&format!("Revoked access for {name}"))?;
+        }
         Ok(())
     }
     pub fn browsers_off(&self) -> Result<()> {
@@ -169,32 +279,82 @@ impl Store {
         Ok(())
     }
     pub fn arm(&self, enabled: bool) -> Result<()> {
+        // Replace the session even on a rapid disarm/rearm in the same second.
+        let was_armed = self.armed();
         self.db().execute(
-            "INSERT OR REPLACE INTO settings VALUES ('arm',unixepoch()+?1)",
-            [if enabled { 900 } else { 0 }],
+            "INSERT OR REPLACE INTO settings VALUES
+             ('arm', CASE WHEN ?1 THEN unixepoch()+900 ELSE 0 END), ('session',random())",
+            [enabled],
         )?;
+        if enabled || was_armed {
+            self.mcp_audit(if enabled {
+                "Writes armed for 15 minutes"
+            } else {
+                "Writes disarmed"
+            })?;
+        }
         Ok(())
     }
-    pub fn armed(&self) -> bool {
-        self.db()
+    fn arm_until(&self) -> Result<i64> {
+        Ok(self
+            .db()
             .query_row(
-                "SELECT value>unixepoch() FROM settings WHERE key='arm'",
+                "SELECT value FROM settings WHERE key='arm' AND value>unixepoch()",
                 [],
                 |row| row.get(0),
             )
-            .unwrap_or(false)
+            .optional()?
+            .unwrap_or(0))
+    }
+    pub fn armed(&self) -> bool {
+        self.arm_until().is_ok_and(|deadline| deadline > 0)
+    }
+    pub fn tool_activity(&self, agent: &Agent, tool: &str, outcome: &str) -> Result<()> {
+        // A call may finish after a credential was revoked and reissued.
+        // Do not attribute that use to the new credential with the same name.
+        self.db().execute(
+            "INSERT OR REPLACE INTO settings
+             SELECT 'seen:'||name, unixepoch() FROM credentials WHERE hash=?1",
+            [&agent.identity],
+        )?;
+        self.mcp_audit(&format!("{} · {tool} · {outcome}", agent.name))
+    }
+    pub fn mcp_audit(&self, message: &str) -> Result<()> {
+        self.log(message, true)
     }
     pub fn audit(&self, message: &str) -> Result<()> {
+        self.log(message, false)
+    }
+    fn log(&self, message: &str, mcp: bool) -> Result<()> {
         let db = self.db();
         db.execute(
-            "INSERT INTO audit(message) VALUES (time('now') || ' UTC  ' || ?1)",
-            [message],
+            "INSERT INTO audit(message,mcp) VALUES (time('now') || ' UTC  ' || ?1,?2)",
+            params![message, mcp],
         )?;
         db.execute(
             "DELETE FROM audit WHERE id <= (SELECT max(id) FROM audit)-1000",
             [],
         )?;
         Ok(())
+    }
+    fn access(&self) -> Result<Vec<Access>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT name,kind='viewer',expires,(SELECT value FROM settings WHERE key='seen:'||name),hash
+             FROM credentials WHERE kind IN ('agent','viewer') AND expires>unixepoch()
+             ORDER BY name COLLATE NOCASE, name"
+        )?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(Access {
+                    name: r.get(0)?,
+                    read_only: r.get(1)?,
+                    expires: r.get(2)?,
+                    last_seen: r.get(3)?,
+                    identity: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
     fn strings(&self, query: &str) -> Result<Vec<String>> {
         let db = self.db();
@@ -205,18 +365,40 @@ impl Store {
     }
     pub fn refresh(&self, s: &mut State) -> Result<()> {
         s.scenes = self.strings("SELECT name FROM scenes ORDER BY name COLLATE NOCASE")?;
-        s.viewers = self.strings("SELECT name FROM credentials WHERE kind='viewer' AND expires>unixepoch() ORDER BY name")?;
-        s.agents = self.strings(
-            "SELECT name FROM credentials WHERE kind IN ('agent','viewer') AND expires>unixepoch() ORDER BY name",
-        )?;
-        s.activity = self.strings("SELECT message FROM audit ORDER BY id DESC LIMIT 50")?;
-        s.armed = self.armed();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let deadline = self.arm_until()?;
+        if s.arm_until > 0 && s.arm_until <= now {
+            self.mcp_audit("Agent write permission expired")?;
+        }
+        s.arm_until = deadline;
+        s.armed = deadline > 0;
+        for old in s.access.iter().filter(|a| a.expires <= now) {
+            self.mcp_audit(&format!("Access expired for {}", old.name))?;
+        }
+        s.access = self.access()?;
+        s.viewers = s
+            .access
+            .iter()
+            .filter(|a| a.read_only)
+            .map(|a| a.name.clone())
+            .collect();
+        s.agents = s.access.iter().map(|a| a.name.clone()).collect();
         s.pending.retain(|p| {
-            s.armed
-                && s.agents.contains(&p.agent)
-                && !s.viewers.contains(&p.agent)
-                && p.created.elapsed().as_secs() < 120
+            let expired = p.seconds_left() == 0;
+            let keep = !expired && s.connected && s.armed && p.permit.check().is_ok();
+            if !keep {
+                let reason = if expired { "expired" } else { "cancelled" };
+                let _ = self.mcp_audit(&format!(
+                    "{} · request {reason} ({} changes)",
+                    p.agent,
+                    p.changes.len()
+                ));
+            }
+            keep
         });
+        s.activity = self.strings("SELECT message FROM audit ORDER BY id DESC LIMIT 50")?;
+        s.mcp_activity =
+            self.strings("SELECT message FROM audit WHERE mcp=1 ORDER BY id DESC LIMIT 100")?;
         Ok(())
     }
 }
@@ -259,6 +441,76 @@ mod tests {
             db.remember_mixer(ip)?;
             assert_eq!(db.last_mixer()?, Some(ip));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_existing_audit_and_preserve_private_credentials() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE audit(id INTEGER PRIMARY KEY,message TEXT);
+            INSERT INTO audit(message) VALUES ('old event');",
+        )?;
+        let db = Store::new(conn)?;
+        db.issue("viewer", "monitor", "private", 120)?;
+        db.tool_activity(&db.identify("private").unwrap(), "get_channel", "succeeded")?;
+        let mut state = State::default();
+        db.refresh(&mut state)?;
+        assert_eq!(state.activity.last().unwrap(), "old event");
+        assert!(!state.mcp_activity.iter().any(|e| e == "old event"));
+        assert_eq!(state.viewers, ["monitor"]);
+        assert!(state.access[0].last_seen.is_some());
+        let serialized = serde_json::to_string(&state)?;
+        assert!(!serialized.contains(&digest("private")) && !serialized.contains("private"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expiry_clears_the_grant_and_pending_requests() -> Result<()> {
+        let app = crate::test_app().await;
+        app.db.issue("agent", "mix", "token", 3600)?;
+        app.db.arm(true)?;
+        let edit =
+            serde_json::json!({"action":"set","changes":[{"path":"/headamp/01/gain","value":0.4}]});
+        app.command(app.db.identify("token"), edit.clone()).await?;
+        let permit = app.db.permit("mix")?;
+        let mut state = app.state.write().await;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        assert!((898..=900).contains(&(state.arm_until - now)));
+        assert_eq!(state.pending.len(), 1);
+        state.arm_until = now;
+        app.db
+            .db()
+            .execute("UPDATE settings SET value=unixepoch() WHERE key='arm'", [])?;
+        assert!(permit.check().is_err());
+        app.db.refresh(&mut state)?;
+        assert!(!state.armed && state.pending.is_empty());
+        assert!(
+            state
+                .mcp_activity
+                .iter()
+                .any(|s| s.contains("permission expired"))
+        );
+        assert!(app.db.identify("token").is_some());
+        drop(state);
+        app.db.arm(true)?;
+        app.command(app.db.identify("token"), edit).await?;
+        let permit = app.db.permit("mix")?;
+        let mut state = app.state.write().await;
+        state.access[0].expires = now;
+        app.db.db().execute(
+            "UPDATE credentials SET expires=unixepoch() WHERE kind='agent'",
+            [],
+        )?;
+        app.db.refresh(&mut state)?;
+        assert!(state.armed && state.pending.is_empty() && state.access.is_empty());
+        assert!(permit.check().is_err() && app.db.identify("token").is_none());
+        assert!(
+            state
+                .mcp_activity
+                .iter()
+                .any(|s| s.contains("Access expired for mix"))
+        );
         Ok(())
     }
 }

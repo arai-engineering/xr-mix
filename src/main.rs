@@ -58,12 +58,23 @@ pub struct State {
     pub agents: Vec<String>,
     pub viewers: Vec<String>,
     pub armed: bool,
+    #[serde(skip)]
+    pub arm_until: i64,
+    #[serde(skip)]
+    pub access: Vec<store::Access>,
+    #[serde(skip)]
+    pub mcp_activity: Vec<String>,
     pub pending: Vec<control::Proposal>,
     pub activity: Vec<String>,
 }
 
-#[derive(Clone)]
-pub struct Agent(pub String);
+// Captured at authentication, before the request can wait for an earlier write.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Agent {
+    pub name: String,
+    identity: String,
+    session: i64,
+}
 
 #[derive(Clone)]
 pub struct App {
@@ -143,7 +154,7 @@ enum Action {
         #[arg(long, env = "XR_MIXER", conflicts_with = "demo")]
         mixer: Option<IpAddr>,
         /// Always show the interactive mixer picker, even for one result.
-        #[arg(long, conflicts_with_all = ["demo", "mcp_only", "no_tui"])]
+        #[arg(long, conflicts_with_all = ["demo", "no_tui"])]
         choose: bool,
         /// Print plain logs instead of the interactive terminal dashboard.
         #[arg(long)]
@@ -154,6 +165,7 @@ enum Action {
         /// Simulate a mixer without sending any network probes.
         #[arg(long)]
         demo: bool,
+        /// Disable the browser service. Use --no-tui for line-oriented commands.
         #[arg(long)]
         mcp_only: bool,
         #[arg(long, default_value = "127.0.0.1:8787")]
@@ -200,14 +212,8 @@ enum Action {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let interactive = matches!(
-        cli.action,
-        Action::Serve {
-            no_tui: false,
-            mcp_only: false,
-            ..
-        }
-    ) && io::stdin().is_terminal()
+    let interactive = matches!(cli.action, Action::Serve { no_tui: false, .. })
+        && io::stdin().is_terminal()
         && io::stdout().is_terminal()
         && !std::env::var("TERM").is_ok_and(|v| v == "dumb");
     if !interactive {
@@ -329,7 +335,6 @@ async fn main() -> Result<()> {
         Action::Pair => println!("Pairing code: {}", db.pair()?),
         Action::Unpair => db.browsers_off()?,
         Action::Agent { name, read_only } => {
-            db.revoke(&name)?;
             let token = store::secret();
             db.issue(
                 if read_only { "viewer" } else { "agent" },

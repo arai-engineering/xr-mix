@@ -37,7 +37,7 @@ Use a trusted private network. Keep the computer awake while controlling the mix
 - `serve` searches automatically. A single compatible mixer connects automatically on first use or when it matches the last address. After a successful sync, XR Mix remembers the address for the next search.
 - `serve --choose` always shows the picker. Use **↑/↓** to select a mixer, **Enter** to connect, **R** to search again, **M** for manual IP entry or **Q** to quit. The picker also opens when there are multiple results, the address changed or nothing replied.
 - Some Wi-Fi networks filter broadcasts. Use **M** or `serve --mixer <IP>` to connect directly. You can also add a known address to a search with `discover --mixer <IP>`. A direct connection still checks the model. During a session the server retries only the selected address. Restart with `--choose` to change it.
-- `--no-tui`, redirected input or output, and `--mcp-only` use plain text. A search that needs a decision exits with instructions. For an unattended server set `--mixer` or `XR_MIXER` explicitly. The backup and setup commands always require an explicit address.
+- Use `--no-tui` for plain text. Redirecting input or output also selects plain text. A search that needs a decision exits with instructions. For an unattended server set `--mixer` or `XR_MIXER` explicitly. The backup and setup commands always require an explicit address.
 
 For a direct connection and an initial backup, replace the example address with the actual mixer IP.
 
@@ -49,18 +49,27 @@ export XR_MIXER=192.0.2.10
 
 ### Terminal dashboard and browser pairing
 
-The dashboard shows the connection, browser URL, active browser tabs, live input and main meters, and MCP control status. At 80×24 all 16 inputs fit. Taller windows add bus meters and a spectrum display. **M** by a channel means its direct mute is on. A dash means no current meter reading.
+The terminal is the local MCP supervisor. It shows the mixer connection, pairing code, console and MCP addresses, pending edits, agent permissions and recent tool calls. The web console handles metering and audio controls. Use an 80×24 terminal or larger for review.
+
+**X disarms all agents immediately**, even during confirmation or an active batch. It clears pending edits and stops subsequent agent changes. Sent changes stay in place. Disarm leaves read access and browser controls available and does not mute the mixer.
 
 | Key | Action |
 | --- | --- |
+| **1** | Review proposals. Use **←/→** to switch requests and **↑/↓** to inspect individual changes |
+| **A** or **R** | Approve or reject the entire selected proposal |
+| **2** | Inspect roles, remaining token lifetime and last use. Select an agent with **↑/↓** and press **V** to revoke access |
+| **3** | Inspect recent activity, including successful, pending and failed MCP tools |
+| **Tab** | Cycle views. Use **Page Up/Down** or **Home/End** to navigate long lists |
+| **W** | Arm all control-capable agents for 15 minutes |
+| **Enter** or **Esc** | Confirm or cancel arming, approval, rejection or revocation |
 | **P** | Replace the pairing code and start a fresh five-minute countdown |
-| **H** | Hide or reveal the current code |
+| **H** | Hide or reveal the current code or temporary demo token |
 | **O** | Open the local web console |
 | **Q** or **Ctrl+C** | Shut down XR Mix and return to the shell |
 
 Open [the console](http://127.0.0.1:8787/) and enter the eight digits shown in the terminal, with or without the space. Pairing grants control of the physical mixer, so share codes only with trusted operators. The code disappears after one use, five minutes, eight attempts or replacement. Paired browsers remember the session for up to 30 days across restarts. Clearing cookies, switching browser profiles or changing the browser hostname can require another code.
 
-With plain logs, run `xr-mix pair` in another terminal for a fresh code. Use `xr-mix unpair` to revoke all browser sessions. Use the same private directory as the running server. The simulator needs no pairing. To get a temporary MCP token for a demo, run `serve --demo --no-tui` or `serve --demo --mcp-only`.
+With plain logs, run `xr-mix pair` in another terminal for a fresh code. Use `xr-mix unpair` to revoke all browser sessions. Use the same private directory as the running server. The simulator needs no pairing. Press **H** to show the temporary demo token or use `serve --demo --no-tui` to print it.
 
 The server checks the model, subscribes to changes, reads current settings and renews meter subscriptions over UDP 10024. It does not apply a scene at startup. When a write cannot be verified it stops the batch and resynchronizes. Changes before the failure may already have taken effect. Never assume a disconnected screen reflects the output state.
 
@@ -94,7 +103,7 @@ If LAN access fails, check [macOS Firewall settings](https://support.apple.com/e
 
 ### MCP
 
-The default service includes MCP over Streamable HTTP at `/mcp`. Use `serve --mcp-only` for a headless server. Issue a revocable token with `xr-mix agent studio` or an inspection-only token with `xr-mix agent observer --read-only`. Live control starts disarmed. See the [tool catalog and connection guide](docs/mcp.md).
+The default service includes MCP over Streamable HTTP at `/mcp`. Use `serve --mcp-only` for terminal supervision without the browser or add `--no-tui` for plain text. Issue a revocable token with `xr-mix agent studio` or an inspection-only token with `xr-mix agent observer --read-only`. Live control starts disarmed. See the [tool catalog and connection guide](docs/mcp.md).
 
 ## Development
 

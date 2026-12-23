@@ -1,4 +1,4 @@
-use crate::{App, Change, State, Values, params, store};
+use crate::{Agent, App, Change, State, Values, params, store};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -12,9 +12,26 @@ pub struct Proposal {
     #[serde(skip)]
     pub created: Instant,
     #[serde(skip)]
-    before: Values,
+    pub(crate) before: Values,
+    #[serde(skip)]
+    pub(crate) permit: store::Permit,
     #[serde(skip)]
     epoch: u64,
+}
+
+impl Proposal {
+    pub fn seconds_left(&self) -> u64 {
+        120u64.saturating_sub(self.created.elapsed().as_secs())
+    }
+    pub fn current(&self, state: &State) -> bool {
+        state.connected
+            && self.epoch == state.epoch
+            && self.seconds_left() > 0
+            && self
+                .before
+                .iter()
+                .all(|(k, v)| state.values.get(k) == Some(v))
+    }
 }
 
 fn positive(v: &Values, path: &str) -> bool {
@@ -176,34 +193,57 @@ pub fn validate(s: &State, changes: &[Change]) -> Result<bool> {
 }
 
 impl App {
-    pub async fn command(&self, agent: Option<String>, body: Value) -> Result<Value> {
-        let _lock = self.serial.lock().await;
+    pub async fn command(&self, agent: Option<Agent>, body: Value) -> Result<Value> {
         let action = body["action"].as_str().context("Missing action")?;
         let confirm = agent.is_none() && body["confirm"] == true;
         let name = body["name"].as_str().unwrap_or("");
-        let who = agent.as_deref().unwrap_or("Console");
+        // Stop the driver's permission first. A long scene recall may still
+        // hold the command lock or be waiting for mixer readback.
+        if matches!(action, "disarm" | "arm" | "revoke") {
+            ensure!(agent.is_none(), "Console only");
+            match action {
+                "disarm" => self.db.arm(false)?,
+                "arm" => {
+                    ensure!(self.state.read().await.connected, "Mixer offline");
+                    self.db.arm(true)?;
+                }
+                _ => self.db.revoke_if(name, body["identity"].as_str())?,
+            }
+            let mut state = self.state.write().await;
+            self.db.refresh(&mut state)?;
+            return Ok(json!({"applied":0}));
+        }
+
+        let _lock = self.serial.lock().await;
+        let mut who = agent
+            .as_ref()
+            .map_or_else(|| "Console".to_owned(), |a| a.name.clone());
         let mut state = self.state.write().await;
         self.db.refresh(&mut state)?;
+        let mut permit = None;
         if let Some(a) = &agent {
-            ensure!(state.agents.contains(a), "Agent revoked");
+            ensure!(
+                state
+                    .access
+                    .iter()
+                    .any(|entry| entry.identity == a.identity),
+                "Agent revoked"
+            );
             ensure!(
                 matches!(action, "scene" | "validate" | "save" | "recall" | "set"),
                 "Console only"
             );
-            ensure!(
-                matches!(action, "scene" | "validate")
-                    || (state.armed && !state.viewers.contains(a)),
-                "Agent control is disarmed or read-only"
-            );
+            if !matches!(action, "scene" | "validate") {
+                let allowed = self.db.permit(&a.name)?;
+                ensure!(
+                    allowed.agent == *a,
+                    "Agent session changed. Request the edit again."
+                );
+                permit = Some(allowed);
+            }
         }
         let mut changes = Vec::new();
         match action {
-            "arm" | "disarm" => {
-                let enabled = action == "arm";
-                ensure!(!enabled || state.connected, "Mixer offline");
-                self.db.arm(enabled)?;
-            }
-            "revoke" => self.db.revoke(name)?,
             "scene" => return Ok(json!(self.db.scene(name)?)),
             "save" | "import" => {
                 let mut values: Values = if action == "save" {
@@ -218,6 +258,9 @@ impl App {
                         path: p.clone(),
                         value: v.clone(),
                     })?;
+                }
+                if let Some(allowed) = &permit {
+                    allowed.check()?;
                 }
                 self.db.save(name, &values, confirm)?;
             }
@@ -255,19 +298,22 @@ impl App {
                     .iter()
                     .position(|p| body["id"] == p.id)
                     .context("Proposal expired")?;
+                ensure!(action == "reject" || confirm, "Confirm approval");
                 let proposal = state.pending.remove(i);
+                let count = proposal.changes.len();
+                who = proposal.agent.clone();
                 if action == "approve" {
-                    ensure!(
-                        confirm
-                            && state.armed
-                            && proposal.epoch == state.epoch
-                            && proposal
-                                .before
-                                .iter()
-                                .all(|(k, v)| state.values.get(k) == Some(v)),
-                        "Mixer changed. Request a new proposal."
-                    );
+                    if !state.armed || !proposal.current(&state) {
+                        self.db
+                            .mcp_audit(&format!("{who} · stale request blocked"))?;
+                        bail!("Mixer changed. Request a new proposal.");
+                    }
+                    proposal.permit.check()?;
+                    permit = Some(proposal.permit);
                     changes = proposal.changes;
+                } else {
+                    self.db
+                        .mcp_audit(&format!("{who} · rejected {count} changes"))?;
                 }
             }
             _ => bail!("Unknown action"),
@@ -277,7 +323,13 @@ impl App {
         }
         let n = changes.len();
         if n > 0 {
-            let guarded = validate(&state, &changes)? || action == "recall";
+            let guarded = validate(&state, &changes).inspect_err(|_| {
+                if action == "approve" {
+                    let _ = self
+                        .db
+                        .mcp_audit(&format!("{who} · approval blocked during validation"));
+                }
+            })? || action == "recall";
             if action == "validate" {
                 return Ok(json!({"valid":true,"requires_approval":guarded}));
             }
@@ -294,30 +346,38 @@ impl App {
                 let epoch = state.epoch;
                 state.pending.push(Proposal {
                     id: id.clone(),
-                    agent: a.clone(),
+                    agent: a.name.clone(),
+                    permit: permit.context("Missing agent write permission")?,
                     changes,
                     created: Instant::now(),
                     before,
                     epoch,
                 });
                 self.db
-                    .audit(&format!("{who} requested {n} guarded changes"))?;
+                    .mcp_audit(&format!("{who} · requested {n} guarded changes"))?;
                 return Ok(json!({"pending":id,"expires_in_seconds":120}));
             }
             let first = changes[0].path.clone();
+            if action == "approve" {
+                self.db
+                    .mcp_audit(&format!("{who} · approved {n} changes"))?;
+            }
             drop(state);
-            let result = self.driver.apply(changes).await;
-            self.db.audit(&format!(
-                "{who} {} {first} ({n})",
-                if result.is_ok() {
-                    "set"
-                } else {
-                    "could not verify"
-                }
-            ))?;
+            let supervised = permit.is_some();
+            let result = self.driver.apply_checked(changes, permit).await;
+            let message = match &result {
+                Ok(()) => format!("{who} · set {first} ({n})"),
+                Err(e) if e.is::<crate::driver::Stopped>() => format!("{who} · {e}"),
+                Err(_) => format!("{who} · could not verify {first} ({n})"),
+            };
+            if supervised {
+                self.db.mcp_audit(&message)?;
+            } else {
+                self.db.audit(&message)?;
+            }
             result?;
             state = self.state.write().await;
-        } else {
+        } else if action != "reject" && agent.is_none() {
             self.db.audit(&format!("{who} {action} {name}"))?;
         }
         self.db.refresh(&mut state)?;
@@ -370,11 +430,15 @@ mod tests {
     #[tokio::test]
     async fn session_guard_and_stale_approval() {
         let app = test_app().await;
-        let who = Some("test".into());
         app.db.issue("agent", "test", "secret", 3600).unwrap();
         let change = json!({"action":"set","changes":[{"path":"/headamp/01/gain","value":0.35}],"confirm":true});
-        assert!(app.command(who.clone(), change.clone()).await.is_err());
+        assert!(
+            app.command(app.db.identify("secret"), change.clone())
+                .await
+                .is_err()
+        );
         app.db.arm(true).unwrap();
+        let who = app.db.identify("secret");
         let id = app.command(who.clone(), change.clone()).await.unwrap()["pending"].clone();
         assert!(id.is_string());
         app.state

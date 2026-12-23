@@ -1,4 +1,4 @@
-use crate::{Agent, App, State, mcp, store, terminal};
+use crate::{App, State, mcp, store, terminal};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -234,14 +234,11 @@ async fn authorize(
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
-            .and_then(|token| {
-                db.authenticate("agent", token)
-                    .or_else(|| db.authenticate("viewer", token))
-            });
-        let Some(name) = name else {
+            .and_then(|token| db.identify(token));
+        let Some(agent) = name else {
             return error(StatusCode::UNAUTHORIZED, "Agent token required");
         };
-        req.extensions_mut().insert(Agent(name));
+        req.extensions_mut().insert(agent);
     } else if !web.demo
         && (path == "/ws" || (path.starts_with("/api/") && path != "/api/pair"))
         && session(req.headers())
@@ -324,10 +321,15 @@ pub async fn serve(
     } else {
         None
     };
+    let demo_token = if demo {
+        let token = store::secret();
+        app.db.issue("agent", "Demo", &token, 86400)?;
+        Some(token)
+    } else {
+        None
+    };
     if screen.is_none() {
-        if demo {
-            let token = store::secret();
-            app.db.issue("agent", "Demo", &token, 86400)?;
+        if let Some(token) = &demo_token {
             println!("Ephemeral MCP token: {token}");
         } else if let Some(code) = &code {
             println!("One-time browser pairing code (5 min): {code}");
@@ -344,7 +346,7 @@ pub async fn serve(
             eprintln!("Could not open browser: {e}");
         }
     }
-    if mcp_only {
+    if mcp_only && screen.is_none() {
         let terminal = app.clone();
         let runtime = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
@@ -381,7 +383,6 @@ pub async fn serve(
             }
             if s.epoch != epoch || !s.connected {
                 epoch = s.epoch;
-                s.pending.clear();
                 if app.db.armed() {
                     let _ = app.db.arm(false);
                 }
@@ -405,7 +406,9 @@ pub async fn serve(
     };
     let dashboard = async {
         match screen {
-            Some(screen) => terminal::monitor(screen, &app, listen, code, open).await,
+            Some(screen) => {
+                terminal::monitor(screen, &app, listen, code, open, mcp_only, demo_token).await
+            }
             None => std::future::pending().await,
         }
     };
@@ -471,6 +474,6 @@ mod tests {
         app.db.issue("viewer", "monitor", "token", 300).unwrap();
         app.db.arm(true).unwrap();
         let cmd = json!({"action":"set","changes":[{"path":"/lr/mix/on","value":1}]});
-        assert!(app.command(Some("monitor".to_owned()), cmd).await.is_err());
+        assert!(app.command(app.db.identify("token"), cmd).await.is_err());
     }
 }
