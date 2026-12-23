@@ -8,3 +8,4 @@
 .env*
 *.pem
 .DS_Store
+/BASE 01.md

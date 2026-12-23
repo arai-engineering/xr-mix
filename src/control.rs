@@ -1,0 +1,494 @@
+use crate::{Agent, App, Change, State, Values, params, store};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::time::Instant;
+
+#[derive(Clone, Serialize)]
+pub struct Proposal {
+    pub id: String,
+    pub agent: String,
+    pub changes: Vec<Change>,
+    #[serde(skip)]
+    pub created: Instant,
+    #[serde(skip)]
+    pub(crate) before: Values,
+    #[serde(skip)]
+    pub(crate) permit: store::Permit,
+    #[serde(skip)]
+    epoch: u64,
+}
+
+impl Proposal {
+    pub fn seconds_left(&self) -> u64 {
+        120u64.saturating_sub(self.created.elapsed().as_secs())
+    }
+    pub fn current(&self, state: &State) -> bool {
+        state.connected
+            && self.epoch == state.epoch
+            && self.seconds_left() > 0
+            && self
+                .before
+                .iter()
+                .all(|(k, v)| state.values.get(k) == Some(v))
+    }
+}
+
+fn positive(v: &Values, path: &str) -> bool {
+    v.get(path).and_then(Value::as_f64).unwrap_or_default() > 0.
+}
+
+// Output nodes 1-6 are buses, 7-10 are internal effects. A send from a
+// return connects two nodes. Treat muted routes as live, since muting can
+// change separately and pre-fader taps do not follow the main fader.
+fn check_routes(s: &State, v: &Values) -> Result<()> {
+    let mut edges = [[false; 10]; 10];
+    let mut links = vec![];
+    if let Some(profile) = &s.profile {
+        for (src, bus) in &profile.loops {
+            let from = bus
+                .strip_prefix("/bus/")
+                .context("Expected bus prefix")?
+                .parse::<usize>()?;
+            ensure!((1..=4).contains(&from), "Expected a physical aux");
+            let ch = src
+                .strip_prefix("/ch/")
+                .context("Expected channel prefix")?
+                .parse::<usize>()?;
+            ensure!((1..=16).contains(&ch), "Expected a channel return");
+            ensure!(
+                v.get(&format!("/routing/aux/{from:02}/src"))
+                    .and_then(Value::as_u64)
+                    == Some((25 + from) as u64),
+                "External output patch changed. Verify cables and reconfigure the profile."
+            );
+            // Resolve physical return sockets, including inputs patched to a second strip.
+            for i in 1..=16 {
+                let key = format!("/ch/{i:02}");
+                let source = v
+                    .get(&format!("{key}/config/insrc"))
+                    .and_then(Value::as_u64)
+                    .context("Input patch incomplete")?;
+                if source + 1 == ch as u64 {
+                    links.push((from - 1, key));
+                }
+            }
+        }
+    }
+    for i in 1..=4 {
+        links.push((5 + i, format!("/rtn/{i}")));
+    }
+    for (from, strip) in links {
+        for j in 1..=10 {
+            let send = format!("{strip}/mix/{j:02}");
+            let tap = v
+                .get(&format!("{send}/tap"))
+                .and_then(Value::as_i64)
+                .with_context(|| format!("Waiting for return tap {send}"))?;
+            let key = if tap == 5 { "grpon" } else { "level" };
+            let enabled = v
+                .get(&format!("{send}/{key}"))
+                .and_then(Value::as_f64)
+                .with_context(|| format!("Waiting for {send}/{key}"))?
+                > 0.;
+            edges[from][j - 1] |= enabled;
+        }
+    }
+    for k in 0..10 {
+        for i in 0..10 {
+            for j in 0..10 {
+                edges[i][j] |= edges[i][k] && edges[k][j];
+            }
+        }
+    }
+    ensure!(
+        !(0..10).any(|i| edges[i][i]),
+        "Feedback path blocked. Lower the conflicting return send first."
+    );
+    Ok(())
+}
+
+pub fn validate(s: &State, changes: &[Change]) -> Result<bool> {
+    ensure!(s.connected, "Mixer is offline or synchronizing");
+    ensure!(
+        !changes.is_empty() && changes.len() <= 5000,
+        "Empty or oversized change set"
+    );
+    let mut guarded = false;
+    let mut route = None;
+    for c in changes {
+        params::validate(c)?;
+        let p = &c.path;
+        ensure!(
+            s.values.contains_key(p),
+            "Parameter unavailable on this mixer: {p}"
+        );
+        guarded |= params::sensitive(p);
+        if p.starts_with("/-snap/") {
+            ensure!(
+                s.values[p]
+                    .as_str()
+                    .is_some_and(|name| !name.trim().is_empty()),
+                "Only existing named snapshots can be renamed"
+            );
+        }
+        if p.starts_with("/fx/") && p.contains("/par/") {
+            let slot = p.split("/par/").next().unwrap();
+            ensure!(
+                s.values[p].is_f64(),
+                "Unsupported discrete effect parameter"
+            );
+            ensure!(
+                !changes
+                    .iter()
+                    .any(|change| change.path == format!("{slot}/type")),
+                "Read the new effect before editing its parameters"
+            );
+        }
+        if p.ends_with("/phantom") && c.value == 1 {
+            ensure!(
+                s.values.get("/lr/mix/on") == Some(&json!(0))
+                    && (1..=4)
+                        .all(|n| s.values.get(&format!("/bus/{n}/mix/on")) == Some(&json!(0)))
+                    && s.values.get("/config/solo/mute") == Some(&json!(1))
+                    && changes.len() == 1,
+                "Mute main, auxiliary and monitor outputs before enabling phantom power separately"
+            );
+        }
+        if p == "/-stat/tape/state" && c.value != 0 {
+            ensure!(
+                positive(&s.values, "/-stat/usbmounted"),
+                "No USB media mounted"
+            );
+        }
+        let external = s.profile.as_ref().is_some_and(|p| !p.loops.is_empty());
+        if external
+            && (p.starts_with("/routing/aux/")
+                || p.ends_with("/config/insrc")
+                || p.contains("link/"))
+        {
+            bail!("Physical patch and stereo links are locked by the external return profile");
+        }
+        if (p.ends_with("/mix/on") && c.value == 1) || (p == "/config/solo/mute" && c.value == 0) {
+            check_routes(s, route.as_ref().unwrap_or(&s.values))?;
+        }
+        if p.ends_with("/level")
+            || p.ends_with("/grpon")
+            || p.ends_with("/tap")
+            || p.ends_with("/config/insrc")
+        {
+            let v = route.get_or_insert_with(|| s.values.clone());
+            for peer in crate::driver::linked_paths(p, v) {
+                v.insert(peer, c.value.clone());
+            }
+            v.insert(p.clone(), c.value.clone());
+            // Always permit cutting a path, even if an external editor has introduced a loop.
+            if c.value.as_f64() != Some(0.0) || p.ends_with("/tap") || p.ends_with("/config/insrc")
+            {
+                check_routes(s, v)?;
+            }
+        }
+    }
+    Ok(guarded)
+}
+
+impl App {
+    pub async fn command(&self, agent: Option<Agent>, body: Value) -> Result<Value> {
+        let action = body["action"].as_str().context("Missing action")?;
+        let confirm = agent.is_none() && body["confirm"] == true;
+        let name = body["name"].as_str().unwrap_or("");
+        // Stop the driver's permission first. A long scene recall may still
+        // hold the command lock or be waiting for mixer readback.
+        if matches!(action, "disarm" | "arm" | "revoke") {
+            ensure!(agent.is_none(), "Console only");
+            match action {
+                "disarm" => self.db.arm(false)?,
+                "arm" => {
+                    ensure!(self.state.read().await.connected, "Mixer offline");
+                    self.db.arm(true)?;
+                }
+                _ => self.db.revoke_if(name, body["identity"].as_str())?,
+            }
+            let mut state = self.state.write().await;
+            self.db.refresh(&mut state)?;
+            return Ok(json!({"applied":0}));
+        }
+
+        let _lock = self.serial.lock().await;
+        let mut who = agent
+            .as_ref()
+            .map_or_else(|| "Console".to_owned(), |a| a.name.clone());
+        let mut state = self.state.write().await;
+        self.db.refresh(&mut state)?;
+        let mut permit = None;
+        if let Some(a) = &agent {
+            ensure!(
+                state
+                    .access
+                    .iter()
+                    .any(|entry| entry.identity == a.identity),
+                "Agent revoked"
+            );
+            ensure!(
+                matches!(action, "scene" | "validate" | "save" | "recall" | "set"),
+                "Console only"
+            );
+            if !matches!(action, "scene" | "validate") {
+                let allowed = self.db.permit(&a.name)?;
+                ensure!(
+                    allowed.agent == *a,
+                    "Agent session changed. Request the edit again."
+                );
+                permit = Some(allowed);
+            }
+        }
+        let mut changes = Vec::new();
+        match action {
+            "scene" => return Ok(json!(self.db.scene(name)?)),
+            "save" | "import" => {
+                let mut values: Values = if action == "save" {
+                    ensure!(state.connected, "Mixer offline");
+                    state.values.clone()
+                } else {
+                    serde_json::from_value(body["values"].clone())?
+                };
+                values.retain(|p, _| params::scene_safe(p));
+                for (p, v) in &values {
+                    params::validate(&Change {
+                        path: p.clone(),
+                        value: v.clone(),
+                    })?;
+                }
+                if let Some(allowed) = &permit {
+                    allowed.check()?;
+                }
+                self.db.save(name, &values, confirm)?;
+            }
+            "delete" => {
+                ensure!(confirm, "Confirm scene deletion");
+                self.db.delete(name)?;
+            }
+            "recall" => {
+                let selection: Option<std::collections::BTreeSet<String>> = body
+                    .get("paths")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?;
+                for (path, value) in self.db.scene(name)? {
+                    if selection
+                        .as_ref()
+                        .is_some_and(|paths| !paths.contains(&path))
+                    {
+                        continue;
+                    }
+                    if state.values.get(&path) != Some(&value) {
+                        ensure!(params::scene_safe(&path), "Unsafe scene field");
+                        changes.push(Change { path, value });
+                    }
+                }
+                if changes.is_empty() {
+                    return Ok(json!({"applied":0}));
+                }
+                changes
+                    .sort_by_key(|c| !c.path.ends_with("/level") || c.value.as_f64() != Some(0.));
+            }
+            "validate" | "set" => changes = serde_json::from_value(body["changes"].clone())?,
+            "approve" | "reject" => {
+                let i = state
+                    .pending
+                    .iter()
+                    .position(|p| body["id"] == p.id)
+                    .context("Proposal expired")?;
+                ensure!(action == "reject" || confirm, "Confirm approval");
+                let proposal = state.pending.remove(i);
+                let count = proposal.changes.len();
+                who = proposal.agent.clone();
+                if action == "approve" {
+                    if !state.armed || !proposal.current(&state) {
+                        self.db
+                            .mcp_audit(&format!("{who} · stale request blocked"))?;
+                        bail!("Mixer changed. Request a new proposal.");
+                    }
+                    proposal.permit.check()?;
+                    permit = Some(proposal.permit);
+                    changes = proposal.changes;
+                } else {
+                    self.db
+                        .mcp_audit(&format!("{who} · rejected {count} changes"))?;
+                }
+            }
+            _ => bail!("Unknown action"),
+        }
+        if matches!(action, "set" | "validate") {
+            ensure!(!changes.is_empty(), "No changes supplied");
+        }
+        let n = changes.len();
+        if n > 0 {
+            let guarded = validate(&state, &changes).inspect_err(|_| {
+                if action == "approve" {
+                    let _ = self
+                        .db
+                        .mcp_audit(&format!("{who} · approval blocked during validation"));
+                }
+            })? || action == "recall";
+            if action == "validate" {
+                return Ok(json!({"valid":true,"requires_approval":guarded}));
+            }
+            if guarded && !confirm {
+                let Some(a) = agent.as_ref() else {
+                    bail!("Confirm this operation before applying")
+                };
+                ensure!(state.pending.len() < 16, "Review pending proposals first");
+                let id = store::secret();
+                let before = changes
+                    .iter()
+                    .map(|c| (c.path.clone(), state.values[&c.path].clone()))
+                    .collect();
+                let epoch = state.epoch;
+                state.pending.push(Proposal {
+                    id: id.clone(),
+                    agent: a.name.clone(),
+                    permit: permit.context("Missing agent write permission")?,
+                    changes,
+                    created: Instant::now(),
+                    before,
+                    epoch,
+                });
+                self.db
+                    .mcp_audit(&format!("{who} · requested {n} guarded changes"))?;
+                return Ok(json!({"pending":id,"expires_in_seconds":120}));
+            }
+            let first = changes[0].path.clone();
+            if action == "approve" {
+                self.db
+                    .mcp_audit(&format!("{who} · approved {n} changes"))?;
+            }
+            drop(state);
+            let supervised = permit.is_some();
+            let result = self.driver.apply_checked(changes, permit).await;
+            let message = match &result {
+                Ok(()) => format!("{who} · set {first} ({n})"),
+                Err(e) if e.is::<crate::driver::Stopped>() => format!("{who} · {e}"),
+                Err(_) => format!("{who} · could not verify {first} ({n})"),
+            };
+            if supervised {
+                self.db.mcp_audit(&message)?;
+            } else {
+                self.db.audit(&message)?;
+            }
+            result?;
+            state = self.state.write().await;
+        } else if action != "reject" && agent.is_none() {
+            self.db.audit(&format!("{who} {action} {name}"))?;
+        }
+        self.db.refresh(&mut state)?;
+        Ok(json!({"applied":n}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Profile, test_app};
+    fn send(n: u8, bus: u8, level: f64) -> Change {
+        Change {
+            path: format!("/ch/{n:02}/mix/{bus:02}/level"),
+            value: json!(level),
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_rejects_feedback_including_intermediate_steps() {
+        let app = test_app().await;
+        let mut s = app.state.write().await;
+        s.profile = Some(Profile {
+            loops: vec![
+                ("/ch/01".into(), "/bus/1".into()),
+                ("/ch/02".into(), "/bus/2".into()),
+            ],
+            ..Default::default()
+        });
+        for (k, v) in &mut s.values {
+            if k.ends_with("/level") || k.ends_with("/grpon") || k.contains("link/") {
+                *v = json!(0);
+            }
+        }
+        assert!(validate(&s, &[send(1, 1, 0.2)]).is_err());
+        assert!(validate(&s, &[send(1, 2, 0.2)]).is_ok());
+        assert!(validate(&s, &[send(1, 2, 0.2), send(2, 1, 0.6), send(1, 2, 0.)]).is_err());
+        assert!(validate(&s, &[send(1, 2, 0.2), send(1, 2, 0.), send(2, 1, 0.5)]).is_ok());
+        let fx = Change {
+            path: "/rtn/1/mix/01/level".into(),
+            value: json!(0.7),
+        };
+        assert!(validate(&s, &[send(1, 7, 0.4), fx]).is_err());
+        s.values.insert("/ch/01/mix/01/level".into(), json!(0.3));
+        assert!(validate(&s, &[send(1, 1, 0.)]).is_ok());
+        s.values.remove("/ch/01/mix/01/level");
+        assert!(validate(&s, &[send(2, 1, 0.2)]).is_err());
+        assert!(validate(&s, &[send(2, 1, 0.)]).is_ok());
+    }
+    #[tokio::test]
+    async fn session_guard_and_stale_approval() {
+        let app = test_app().await;
+        app.db.issue("agent", "test", "secret", 3600).unwrap();
+        let change = json!({"action":"set","changes":[{"path":"/headamp/01/gain","value":0.35}],"confirm":true});
+        assert!(
+            app.command(app.db.identify("secret"), change.clone())
+                .await
+                .is_err()
+        );
+        app.db.arm(true).unwrap();
+        let who = app.db.identify("secret");
+        let id = app.command(who.clone(), change.clone()).await.unwrap()["pending"].clone();
+        assert!(id.is_string());
+        app.state
+            .write()
+            .await
+            .values
+            .insert("/headamp/01/gain".into(), json!(0.25));
+        assert!(
+            app.command(None, json!({"action":"approve","id":id,"confirm":true}))
+                .await
+                .is_err()
+        );
+        let id = app.command(who.clone(), change.clone()).await.unwrap()["pending"].clone();
+        app.command(None, json!({"action":"approve","id":id,"confirm":true}))
+            .await
+            .unwrap();
+        app.db.revoke("test").unwrap();
+        assert!(app.command(who, change).await.is_err());
+    }
+    #[tokio::test]
+    async fn scene_is_scoped_and_recall_is_guarded() {
+        let app = test_app().await;
+        app.command(None, json!({"action":"save","name":"test"}))
+            .await
+            .unwrap();
+        assert!(
+            !app.db
+                .scene("test")
+                .unwrap()
+                .contains_key("/headamp/01/phantom")
+        );
+        let path = "/ch/01/mix/fader";
+        let before = app.state.read().await.values[path].clone();
+        app.command(
+            None,
+            json!({"action":"set","changes":[{"path":path,"value":0.2}]}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            app.command(None, json!({"action":"recall","name":"test"}))
+                .await
+                .is_err()
+        );
+        app.command(
+            None,
+            json!({"action":"recall","name":"test","confirm":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.state.read().await.values[path], before);
+    }
+}
