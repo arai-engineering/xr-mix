@@ -133,14 +133,24 @@ The server checks the model, subscribes to changes, reads current settings and r
 
 [Preview the phone layout](docs/phone.png)
 
-The default listener is loopback only. To serve the console over HTTPS, replace the example address with the computer's private LAN IP.
+Run **one copy of XR Mix per mixer** on a computer that stays awake. Each trusted operator uses a browser on the same private network. Only the host needs the executable. The simulator and the default listener are limited to the host computer.
+
+For a live mixer, replace `192.0.2.20` with the **computer's** LAN IP. If XR Mix is already using that port, press **Q** in its dashboard before restarting with LAN access. Use the same private directory as your usual setup. Run `cert` once, then start the server. Keep your usual `--profile` and `--mixer` options if you use them.
 
 ```sh
 xr-mix cert 192.0.2.20
 xr-mix serve --listen 192.0.2.20:8787
 ```
 
-Transfer only the public `xr-mix-root.cer` file to your own devices over a trusted channel. Verify its origin before trusting it. On iOS follow [Apple's certificate trust instructions](https://support.apple.com/en-us/102390). Keep the private key and database on the server. Open the computer's HTTPS address on the phone and pair it. The Mac can still use loopback HTTP. The server certificate is valid for 180 days. A change to the LAN IP requires a new certificate. Back up the old identity files outside the app directory before generating a replacement.
+1. Transfer only the public `xr-mix-root.cer` file to each device over a trusted channel. Verify its origin, then install and trust the certificate on each device. On iOS follow [Apple's certificate trust instructions](https://support.apple.com/en-us/102390). Keep the private key and database on the host.
+2. Open `https://192.0.2.20:8787/` with your host's address and enter the terminal's eight-digit code. The host can still use [loopback HTTP](http://127.0.0.1:8787/).
+3. After each browser pairs, press **P** on the host for the next person. Each code works once for up to five minutes. A new code leaves paired browsers connected. Use `xr-mix unpair` to revoke **all** browser sessions.
+
+**Everyone controls the same mix.** One person can watch the main mix while another selects a monitor bus under **Sends on faders**. Each tab has its own view and lock. Faders, mutes, routing, FX, scenes and the analyzer source are shared. Every paired browser has full control, including agent approvals. The lock only prevents accidental changes in that tab. There are no monitor-only browser accounts.
+
+For **two physical mixers**, run two servers with different `--home` directories, `--mixer` addresses and listening ports. Use the right profile and certificate for each rig. When using the same host IP, open the consoles in separate browser profiles because cookies are shared across ports.
+
+The server certificate is valid for 180 days. When it expires or the host's LAN IP changes, stop XR Mix and move `server.key`, `server.pem` and `xr-mix-root.cer` to a private backup outside the app directory. Run `cert` with the current address, restart the server and replace the trusted certificate on each device.
 
 If LAN access fails, check [macOS Firewall settings](https://support.apple.com/en-gb/guide/mac-help/-mh11783/mac) and Wi-Fi client isolation. Do not expose this service or UDP 10024 to the public internet. Devices with direct access to the mixer's OSC port can bypass XR Mix controls.
 

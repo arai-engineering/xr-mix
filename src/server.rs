@@ -456,22 +456,23 @@ mod tests {
         let token = app.db.exchange(&code).unwrap();
         assert!(app.db.exchange(&code).is_err());
         let cookie = format!("xr_session={token}");
+        let next_code = app.db.pair().unwrap();
+        let other = format!("xr_session={}", app.db.exchange(&next_code).unwrap());
+        assert_ne!(cookie, other);
         for (request, status) in [
             (get_request(host, origin, ""), 401),
             (get_request(host, origin, &cookie), 200),
+            (get_request(host, origin, &other), 200),
             (get_request("other.invalid", origin, &cookie), 403),
             (get_request(host, "https://other.invalid", &cookie), 403),
         ] {
             assert_eq!(r.clone().oneshot(request).await.unwrap().status(), status);
         }
         app.db.browsers_off().unwrap();
-        assert_eq!(
-            r.oneshot(get_request(host, origin, &cookie))
-                .await
-                .unwrap()
-                .status(),
-            401
-        );
+        for session in [&cookie, &other] {
+            let request = get_request(host, origin, session);
+            assert_eq!(r.clone().oneshot(request).await.unwrap().status(), 401);
+        }
         let headless = router(app, host.parse().unwrap(), true, true);
         assert_eq!(
             headless

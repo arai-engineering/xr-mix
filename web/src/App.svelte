@@ -2,8 +2,8 @@
   import { onMount } from 'svelte'
   import {
     AudioLines, SlidersVertical, ChartNoAxesColumn, Route, PanelsTopLeft, Save,
-    LockKeyhole, LockKeyholeOpen, Bot, Settings2, Usb, Layers, ChevronsUpDown,
-    MousePointer2, Headphones, Plus, ChevronDown, X, Radio, ArrowRight, Terminal
+    LockKeyhole, LockKeyholeOpen, Bot, Settings2, Usb, Layers,
+    MousePointer2, Headphones, Plus, X, Radio, ArrowRight, Terminal
   } from '@lucide/svelte'
   import { mixer,ui,connect,pair,name,channels,returns,buses,dcas,effects,destinations,
     change,number,defined,seq,toggle,writable,sources,notify,pad,strips } from './mixer.svelte'
@@ -169,14 +169,10 @@
         </div>
         <label class={['sends', { active: destination }]}>
           <span>Sends on faders</span>
-          <div class="destination">
-            <ChevronsUpDown size={16}/>
-            <select aria-label="Sends on faders" disabled={!sendable} value={destination}
-              onchange={e=>ui.send=Number(e.currentTarget.value)}>
-              {#each destinations as id,n}<option value={n}>{name(id)}</option>{/each}
-            </select>
-            <ChevronDown size={14}/>
-          </div>
+          <select aria-label="Sends on faders" disabled={!sendable} value={destination}
+            onchange={e=>ui.send=Number(e.currentTarget.value)}>
+            {#each destinations as id,n}<option value={n}>{name(id)}</option>{/each}
+          </select>
         </label>
       </section>
     {/if}

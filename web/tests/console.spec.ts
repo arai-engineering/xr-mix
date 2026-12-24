@@ -48,6 +48,30 @@ test('Mixer follows the server and locks out local writes',async ({page},info)=>
   await expect(button(page,'Solo Kick')).toHaveAttribute('aria-pressed','false')
 })
 
+test('Two browsers share mixer changes but keep their own destination and lock',async({browser,page})=>{
+  const second=await browser.newPage()
+  try {
+    await Promise.all([start(page),start(second)])
+    const destination=page.getByLabel('Sends on faders')
+    await second.getByLabel('Sends on faders').selectOption('1')
+    await expect(second.getByLabel('Kick send 1 level',{exact:true})).toBeEnabled()
+    await expect(destination).toHaveValue('0')
+    await second.getByLabel('Sends on faders').selectOption('0')
+    await button(second,'Lock console').click()
+    const mute=button(page,'Mute Kick')
+    const mirror=button(second,'Mute Kick')
+    await expect(mirror).toBeDisabled()
+    const initial=await mute.getAttribute('aria-pressed')
+    await mute.click()
+    await expect(mirror).toHaveAttribute('aria-pressed',String(initial!=='true'))
+    await button(second,'Unlock console').click()
+    await mirror.click()
+    await expect(mute).toHaveAttribute('aria-pressed',initial!)
+  } finally {
+    await second.close()
+  }
+})
+
 test('EQ, analyzer, rack, routing and recording',async({page},info)=>{
   const errors:string[]=[]
   page.on('pageerror',err=>errors.push(err.message))
@@ -127,6 +151,37 @@ test('Phone layout and local layers',async({browser},info)=>{
   await expect(page.getByRole('dialog').getByRole('slider',{name:'Main LR level'})).toBeInViewport()
   await button(page,'Close master strip').tap()
   await page.close()
+})
+
+test('Phone layout · small menus leave room for labels and a centered arrow',async({page})=>{
+  await start(page)
+  const checkMenu=async(name:string)=>{
+    const menu=page.getByRole('combobox',{name}).first()
+    await expect(menu).toBeVisible()
+    const layout=await menu.evaluate(async (el:HTMLSelectElement)=>{
+      await document.fonts.ready
+      const style=getComputedStyle(el)
+      const ctx=document.createElement('canvas').getContext('2d')!
+      ctx.font=[style.fontWeight,style.fontSize,style.fontFamily].join(' ')
+      const width=el.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight)
+      return {
+        centered:style.backgroundImage!=='none' && style.backgroundPositionY==='50%',
+        clipped:[...el.options].filter(o=>ctx.measureText(o.label).width>width+1).map(o=>o.label)
+      }
+    })
+    expect(layout,name).toEqual({centered:true,clipped:[]})
+  }
+  await checkMenu('Sends on faders')
+  await button(page,'Settings').click()
+  await checkMenu('Peak hold')
+  await checkMenu('Clip alert')
+  await button(page,'Routing').click()
+  await button(page,'Outputs').click()
+  await checkMenu('Source')
+  await checkMenu('Tap')
+  await button(page,'Effects').click()
+  await button(page,'Edit FX 2 Stereo Delay').click()
+  await checkMenu('FX 2 Mode')
 })
 
 test('Set a precise fader level and check studio tools',async({page})=>{
