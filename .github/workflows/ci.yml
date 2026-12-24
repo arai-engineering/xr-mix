@@ -19,6 +19,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.10
+      - name: Check release metadata
+        run: |
+          bun test scripts/release.test.ts
+          bun scripts/release.ts check
       - name: Install Rust
         run: |
           rustup toolchain install 1.94.0 --profile minimal --component clippy,rustfmt
@@ -106,7 +110,7 @@ jobs:
           path: xr-mix-${{ matrix.platform }}.*
 
   release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/tags/v')
     needs: [verify, dependencies, bundle]
     runs-on: ubuntu-latest
     permissions:
@@ -116,16 +120,36 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Require a version from main
-        run: git merge-base --is-ancestor HEAD origin/main
+      - name: Require the tagged commit from main
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$(git rev-parse HEAD)"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.10
+      - name: Check the release tag and assemble release notes
+        run: |
+          bun scripts/release.ts check "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          echo >> "$RUNNER_TEMP/notes.md"
+          cat .github/release-footer.md >> "$RUNNER_TEMP/notes.md"
       - uses: actions/download-artifact@v8
         with:
           pattern: xr-mix-*
           merge-multiple: true
+          path: dist
       - name: Publish verified archives
+        working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check xr-mix-*.sha256
+          archives=(xr-mix-linux-x86_64.tar.gz xr-mix-macos-arm64.tar.gz xr-mix-windows-x86_64.zip)
+          for archive in "${archives[@]}"; do
+            sha256sum "$archive" | diff - "$archive.sha256"
+          done
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
+            flags=(--prerelease --latest=false)
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes xr-mix-*.tar.gz xr-mix-*.zip xr-mix-*.sha256
+            --verify-tag --title "XR Mix $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" \
+            "${flags[@]}" "${archives[@]}" "${archives[@]/%/.sha256}"

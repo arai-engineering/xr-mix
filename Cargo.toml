@@ -1,6 +1,6 @@
 [package]
 name = "xr-mix"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 license = "MIT"
 edition = "2024"
 rust-version = "1.94"
@@ -13,6 +13,7 @@ axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 clap = { version = "4", features = ["derive", "env"] }
 if-addrs = "0.15"
 mime_guess = "2"
+qrcode = { version = "0.14", default-features = false }
 rand = "0.9"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 rcgen = "0.14"

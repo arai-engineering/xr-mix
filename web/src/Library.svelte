@@ -2,6 +2,8 @@
   import { Download,Trash2,Upload,Save } from '@lucide/svelte'
   import { mixer,ui,command,notify,seq,pad,number,writable,type Values,type Value } from './mixer.svelte'
   import Param from './Param.svelte'
+  import Sessions from './Sessions.svelte'
+  import Identity from './Identity.svelte'
   let title=$state('')
   let selected=$state('')
   let scene=$state<Values>({})
@@ -89,7 +91,7 @@
 {#if ui.page==='Scenes'}
   <div class="row"><h1>Scenes</h1>
     <input type="file" accept=".json,application/json" hidden bind:this={file} onchange={upload}/>
-    <button disabled={ui.locked} onclick={()=>file?.click()}><Upload size={15}/>Import</button>
+    <button disabled={!writable()} onclick={()=>file?.click()}><Upload size={15}/>Import</button>
   </div>
   <section class="card">
     <form class="line" onsubmit={e=>{e.preventDefault();void save(title.trim())}}>
@@ -108,7 +110,7 @@
       <div class="row">
         <h2>{selected}</h2>
         <div class="line">
-          <button disabled={ui.locked} onclick={remove}><Trash2 size={15}/>Delete</button>
+          <button disabled={!writable()} onclick={remove}><Trash2 size={15}/>Delete</button>
           <button onclick={download}><Download size={15}/>Export</button>
           <button class="primary" disabled={!included.length||!writable()} onclick={restore}>Recall {included.length} changes</button>
         </div>
@@ -153,7 +155,7 @@
       <small>{mixer.connected?'No named snapshots on this mixer.':'Waiting for mixer data.'}</small>
     {/each}
   </details>
-{:else if ui.page==='Agents'}
+{:else if ui.page==='Agents' && mixer.session.role==='admin'}
   <h1>Agent access</h1>
   <section class="card">
     <div class="row">
@@ -191,6 +193,8 @@
   </section>
 {:else}
   <h1>Settings</h1>
+  <Identity/>
+  {#if mixer.session.role==='admin'}<Sessions/>{/if}
   <div class="grid">
     <section class="card">
       <h2>{mixer.model || 'Mixer'} · {mixer.firmware}</h2>
@@ -212,8 +216,12 @@
           </select>
         </label>
       </div>
-      <p>Click a fader reading to enter dB. Use 1–9 for views, [ and ] for banks, L to lock and R to clear peaks.</p>
-      <p>The console lock prevents edits from this screen. Other devices and armed agents remain independent.</p>
+      {#if mixer.session.role==='viewer'}
+        <p>Viewer access is read-only. You can choose layers and run a soundcheck on this browser.</p>
+      {:else}
+        <p>Click a fader reading to enter dB. Use number keys for views, [ and ] for banks, L to lock and R to clear peaks.</p>
+        <p>The console lock prevents edits from this screen. Other devices and armed agents remain independent.</p>
+      {/if}
     </section>
     <section class="card">
       <h2>Stereo link preferences</h2>
@@ -229,7 +237,7 @@
     </section>
   </div>
 {/if}
-{#if ui.page!=='Scenes'}
+{#if ui.page!=='Scenes' && mixer.session.role==='admin'}
   <section class="card">
     <h2>Recent activity</h2>
     <div class="list">

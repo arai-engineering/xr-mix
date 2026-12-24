@@ -13,6 +13,9 @@ try {
   const name = process.platform === 'win32' ? 'xr-mix.exe' : 'xr-mix'
   const binary = join(dir, name)
   copyFileSync(join('target', 'release', name), binary)
+  const version = Bun.spawnSync([binary, '--version'], { cwd: dir })
+  assert.equal(version.exitCode, 0)
+  assert.equal(version.stdout.toString().trim(), 'xr-mix ' + (await Bun.file('web/package.json').json()).version)
   const server = Bun.spawn([binary, '--home', dir, 'serve', '--demo', '--no-tui', '--listen', '127.0.0.1:0'], {
     cwd: dir, stdout: 'pipe', stderr: 'inherit',
     env: { HOME: dir, USERPROFILE: dir, SystemRoot: process.env.SystemRoot, TEMP: dir, TMP: dir }

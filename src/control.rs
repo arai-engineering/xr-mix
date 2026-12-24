@@ -181,7 +181,40 @@ pub fn validate(s: &State, changes: &[Change]) -> Result<(bool, Values)> {
 
 impl App {
     pub async fn command(&self, agent: Option<Agent>, body: Value) -> Result<Value> {
+        self.run_command(agent, None, body).await
+    }
+
+    pub async fn browser_command(
+        &self,
+        browser: &crate::sessions::BrowserSession,
+        body: Value,
+    ) -> Result<Value> {
+        self.run_command(None, Some(browser), body).await
+    }
+
+    async fn run_command(
+        &self,
+        agent: Option<Agent>,
+        browser: Option<&crate::sessions::BrowserSession>,
+        body: Value,
+    ) -> Result<Value> {
         let action = body["action"].as_str().context("Missing action")?;
+        if let Some(user) = browser {
+            ensure!(
+                user.allows(action),
+                "This session cannot perform that action"
+            );
+        }
+        let browser_permit =
+            browser
+                .filter(|user| user.id != "demo")
+                .map(|user| store::Permit::Browser {
+                    db: self.db.clone(),
+                    access: user.clone(),
+                });
+        if let Some(permit) = &browser_permit {
+            permit.check()?;
+        }
         let confirm = agent.is_none() && body["confirm"] == true;
         let name = body["name"].as_str().unwrap_or("");
         // Stop the driver's permission first. A long scene recall may still
@@ -202,12 +235,16 @@ impl App {
         }
 
         let _lock = self.serial.lock().await;
-        let mut who = agent
-            .as_ref()
-            .map_or_else(|| "Console".to_owned(), |a| a.name.clone());
+        let mut who = agent.as_ref().map_or_else(
+            || browser.map_or_else(|| "Console".to_owned(), |user| user.name.clone()),
+            |a| a.name.clone(),
+        );
         let mut state = self.state.write().await;
         self.db.refresh(&mut state)?;
-        let mut permit = None;
+        if let Some(p) = &browser_permit {
+            p.check()?;
+        }
+        let mut permit = browser_permit;
         if let Some(a) = &agent {
             ensure!(
                 state
@@ -223,7 +260,7 @@ impl App {
             if !matches!(action, "scene" | "validate") {
                 let allowed = self.db.permit(&a.name)?;
                 ensure!(
-                    allowed.agent == *a,
+                    matches!(&allowed, store::Permit::Agent{agent,..} if agent == a),
                     "Agent session changed. Request the edit again."
                 );
                 permit = Some(allowed);
@@ -313,6 +350,14 @@ impl App {
         }
         let n = changes.len();
         if n > 0 {
+            if let Some(user) = browser {
+                ensure!(
+                    changes
+                        .iter()
+                        .all(|change| user.allows_change(change, &state.values)),
+                    "Changes outside the assigned monitor sends are not allowed"
+                );
+            }
             let (guarded, fx) = validate(&state, &changes).inspect_err(|_| {
                 if action == "approve" {
                     let _ = self
@@ -362,7 +407,7 @@ impl App {
                     .mcp_audit(&format!("{who} · approved {n} changes"))?;
             }
             drop(state);
-            let supervised = permit.is_some();
+            let supervised = matches!(permit, Some(store::Permit::Agent { .. }));
             let result = self.driver.apply_checked(changes, permit, fx).await;
             let message = match &result {
                 Ok(()) => format!("{who} · set {first} ({n})"),

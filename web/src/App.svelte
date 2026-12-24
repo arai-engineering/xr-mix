@@ -5,7 +5,7 @@
     LockKeyhole, LockKeyholeOpen, Bot, Settings2, Usb, Layers,
     MousePointer2, Headphones, Plus, X, Radio, ArrowRight, Terminal
   } from '@lucide/svelte'
-  import { mixer,ui,connect,pair,name,channels,returns,buses,dcas,effects,destinations,
+  import { mixer,ui,connect,pair,leave,roleNames,name,channels,returns,buses,dcas,effects,destinations,
     change,number,defined,seq,toggle,writable,sources,notify,pad,strips } from './mixer.svelte'
   import Strip from './Strip.svelte'
   import Spectrum from './Spectrum.svelte'
@@ -14,13 +14,15 @@
   import Routing from './Routing.svelte'
   import Library from './Library.svelte'
   import Rack from './Rack.svelte'
+  import MonitorMix from './MonitorMix.svelte'
 
-  const tabs = [
+  const pages = [
     {title:'Mixer',icon:SlidersVertical}, {title:'Channel',icon:AudioLines},
     {title:'Analyzer',icon:ChartNoAxesColumn},{title:'Routing',icon:Route},
     {title:'Effects',icon:PanelsTopLeft},{title:'Scenes',icon:Save},
     {title:'USB',icon:Usb},{title:'Agents',icon:Bot},{title:'Settings',icon:Settings2}
   ]
+  const tabs = $derived(pages.filter(tab=>tab.title!=='Agents' || mixer.session.role==='admin'))
   const base: Record<string,string[]> = {
     '1–8':channels.slice(0,8), '9–16':channels.slice(8), 'All':channels,
     'Returns':returns, 'Buses':buses, 'FX sends':effects, 'DCAs':dcas
@@ -32,6 +34,17 @@
   let code = $state('')
   let pairError = $state('')
   let connecting = $state(false)
+  let paired = $derived(Boolean(mixer.session.id))
+  const local = ['127.0.0.1','localhost','[::1]'].includes(location.hostname)
+  function invitation() {
+    if (!location.hash.startsWith('#join=')) return
+    const digits = location.hash.slice(6)
+    history.replaceState(history.state,'',location.pathname+location.search)
+    code = /^\d{8}$/.test(digits) ? digits.slice(0,4)+' '+digits.slice(4) : ''
+    pairError = code?'':'Invalid invitation. Enter the eight-digit code from the host.'
+    ui.joining = true
+  }
+  invitation()
   let status = $derived(!ui.online?'Reconnecting':mixer.demo?'Demo':mixer.connected?'Live':'Syncing')
   let solos = $derived(seq(32).map(n=>'/-stat/solosw/'+pad(n)).filter(path=>number(path)))
   let layerDialog=$state<HTMLDialogElement>()
@@ -40,16 +53,17 @@
   let layer = $state<string[]>([])
 
   onMount(() => {
+    window.addEventListener('hashchange',invitation)
     try {ui.layers=JSON.parse(localStorage.getItem('xr.layers')??'{}')} catch {ui.layers={}}
     void connect()
     function shortcuts(event:KeyboardEvent) {
-      if(ui.pairing || event.repeat || event.ctrlKey || event.altKey || event.metaKey ||
+      if(ui.pairing || ui.joining || mixer.session.role==='monitor' || event.repeat || event.ctrlKey || event.altKey || event.metaKey ||
         document.querySelector('dialog[open]') ||
         (event.target instanceof HTMLElement && event.target.matches('input,textarea,select,[contenteditable]'))) return
       const key=event.key.toLowerCase()
       if(key==='l') ui.locked=!ui.locked
       if(key==='r') ui.peakReset++
-      if(/^[1-9]$/.test(key)) browse(tabs[Number(key)-1].title)
+      if(/^[1-9]$/.test(key) && tabs[Number(key)-1]) browse(tabs[Number(key)-1].title)
       if(ui.page==='Mixer' && (key==='[' || key===']')) {
         const labels=Object.keys(banks)
         ui.bank=labels[(labels.indexOf(ui.bank)+labels.length+(key==='['?-1:1))%labels.length]
@@ -57,7 +71,10 @@
       }
     }
     window.addEventListener('keydown',shortcuts)
-    return ()=>window.removeEventListener('keydown',shortcuts)
+    return ()=>{
+      window.removeEventListener('keydown',shortcuts)
+      window.removeEventListener('hashchange',invitation)
+    }
   })
   function persist() {
     try {localStorage.setItem('xr.layers',JSON.stringify(ui.layers))} catch {notify('Layout storage unavailable',true)}
@@ -79,11 +96,12 @@
   }
   async function submitPair(event: SubmitEvent) {
     event.preventDefault()
-    if (connecting) return
+    if (connecting || (!paired && !ui.pairing)) return
     connecting = true
     pairError = ''
     try {
       await pair(code.replace(/\s/g, ''))
+      ui.joining = false
       code = ''
     } catch (error) {
       pairError = error instanceof TypeError ? 'Cannot reach XR Mix. Check that the server is running.' : (error as Error).message
@@ -102,29 +120,46 @@
   </div>
 {/snippet}
 
-{#if ui.pairing}
+{#if ui.pairing || ui.joining}
   <section class="pairing">
     <form class="card" onsubmit={submitPair}>
       {@render brand()}
       <div>
-        <h1>Pair this browser</h1>
-        <p id="pair-instructions">Enter the eight-digit code from the XR Mix terminal. It expires in five minutes.</p>
+        <h1>{paired?'Switch session?':'Pair this browser'}</h1>
+        <p id="pair-instructions">
+          {#if paired}
+            You’re using <strong>{mixer.session.name}</strong> · {roleNames[mixer.session.role]}.
+            Connecting replaces this session in all tabs for this address.
+          {:else}
+            Enter your eight-digit invitation code from the host.
+          {/if}
+        </p>
       </div>
       <input placeholder="0000 0000" aria-label="Pairing code" required inputmode="numeric" autocomplete="one-time-code"
         pattern={'\\s*[0-9]{4}\\s*[0-9]{4}\\s*'} title="Enter eight digits with an optional space in the middle."
         aria-describedby={pairError?'pair-error':'pair-instructions'} aria-invalid={Boolean(pairError)}
         readonly={connecting} bind:value={code} oninput={()=>pairError=''}/>
       {#if pairError}<p id="pair-error" role="alert">{pairError}</p>{/if}
-      <button class="primary" disabled={connecting}>
+      <button class="primary" disabled={connecting || (!paired && !ui.pairing)}>
         {connecting?'Connecting…':'Connect'}<ArrowRight size={17} aria-hidden="true"/>
       </button>
-      <small><LockKeyhole size={14} aria-hidden="true"/> This browser can control the mixer for 30 days.</small>
-      <div class="pair-help">
-        <Terminal size={17} aria-hidden="true"/>
-        <p>Press <kbd>P</kbd> in the terminal dashboard for a new code. Without the dashboard, run <code>xr-mix pair</code> with the same <code>--home</code> as the server.</p>
-      </div>
+      {#if paired}
+        <button type="button" disabled={connecting} onclick={()=>{ui.joining=false;code='';pairError=''}}>Keep current session</button>
+      {:else if ui.pairing && local}
+        <div class="pair-help">
+          <Terminal size={17} aria-hidden="true"/>
+          <p>For admin access on this computer, press <kbd>P</kbd> in the terminal dashboard or run <code>xr-mix pair</code> with the running server’s <code>--home</code>.</p>
+        </div>
+        <button type="button" disabled={connecting} onclick={leave}>Clear session and reload</button>
+      {:else if ui.pairing}
+        <p class="pair-help">Ask the host to open Settings → Sessions for a fresh invitation.</p>
+      {:else}
+        <small role="status">Checking this browser’s session…</small>
+      {/if}
     </form>
   </section>
+{:else if mixer.session.role==='monitor'}
+  <MonitorMix/>
 {:else}
   <div class="console">
     <header>
@@ -145,12 +180,17 @@
         {/if}
         <button class="status" onclick={() => ui.page='Settings'} title="Connection diagnostics">
           <i class={[{ warn: !ui.online || !mixer.connected }]}></i>
-          <span>{mixer.model || 'XR'}</span> {status}
+          {#if paired && mixer.session.role!=='admin'}
+            <b class="guest">{mixer.session.name} · {roleNames[mixer.session.role]}</b>
+          {:else}<span>{mixer.model || 'XR'}</span>{/if}
+          {status}
         </button>
+        {#if mixer.session.role!=='viewer'}
         <button class={['icon', { enabled: ui.locked }]} aria-label={ui.locked?'Unlock console':'Lock console'}
           title={ui.locked?'Unlock console':'Lock console'} onclick={() => ui.locked=!ui.locked}>
           {#if ui.locked}<LockKeyhole size={17}/>{:else}<LockKeyholeOpen size={17}/>{/if}
         </button>
+        {/if}
       </div>
     </header>
 
@@ -245,6 +285,12 @@
     </div>
   </dialog>
 {/if}
+
 {#if ui.message}
   <button class={['toast', { fault: ui.fault }]} onclick={()=>ui.message=''}><Radio size={16}/>{ui.message}</button>
 {/if}
+
+<style>
+  .guest{max-width:clamp(92px,15vw,184px);overflow:hidden;text-overflow:ellipsis;color:var(--cyan)}
+  #pair-instructions{overflow-wrap:anywhere}
+</style>

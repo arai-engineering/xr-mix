@@ -1,7 +1,11 @@
-use crate::{App, State, mcp, store, terminal};
+use crate::{
+    App, State, mcp,
+    sessions::{BrowserSession, Connected},
+    store, terminal,
+};
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{
         Request, State as AxumState, WebSocketUpgrade,
@@ -10,7 +14,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde_json::{Value, json};
 use std::{
@@ -70,16 +74,7 @@ fn error(code: StatusCode, text: impl ToString) -> Response {
     (code, Json(json!({"error":text.to_string()}))).into_response()
 }
 
-fn session(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .find_map(|s| s.trim().strip_prefix("xr_session="))
-}
-
-async fn socket(mut socket: WebSocket, app: App, session_key: Option<String>) {
+async fn socket(mut socket: WebSocket, app: App, user: BrowserSession) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Browser<'a>(&'a AtomicUsize);
     impl Drop for Browser<'_> {
@@ -89,6 +84,7 @@ async fn socket(mut socket: WebSocket, app: App, session_key: Option<String>) {
     }
     app.clients.fetch_add(1, Ordering::Relaxed);
     let _browser = Browser(&app.clients);
+    let _online = Connected::new(&app.db, &user.id);
     let mut last = State::default();
     let mut last_meta = Value::Null;
     let mut ticks = tokio::time::interval(Duration::from_millis(50));
@@ -99,20 +95,22 @@ async fn socket(mut socket: WebSocket, app: App, session_key: Option<String>) {
             _=ticks.tick()=>{},
             msg=socket.recv()=>match msg { Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue, _=>break },
         }
-        if count.is_multiple_of(20)
-            && session_key
-                .as_ref()
-                .is_some_and(|k| app.db.authenticate("browser", k).is_none())
-        {
+        if count.is_multiple_of(20) && user.id != "demo" && !app.db.browser_active(&user.id) {
             break;
         }
         count = count.wrapping_add(1);
-        let s = app.state.read().await;
+        let shared = app.state.read().await;
+        let monitor = user.monitor_view(&shared);
+        let s = monitor.as_ref().unwrap_or(&shared);
         if s.epoch != last.epoch && count > 1 {
             break;
         }
         let mut frame = json!({"meters":s.meters});
-        let meta = json!({"connected":s.connected,"armed":s.armed,"model":s.model,"firmware":s.firmware,"agents":s.agents,"viewers":s.viewers,"scenes":s.scenes,"pending":s.pending,"activity":s.activity});
+        let meta = if user.role == "admin" {
+            json!({"connected":s.connected,"armed":s.armed,"model":s.model,"firmware":s.firmware,"agents":s.agents,"viewers":s.viewers,"scenes":s.scenes,"pending":s.pending,"activity":s.activity})
+        } else {
+            json!({"connected":s.connected,"model":s.model,"firmware":s.firmware,"scenes":s.scenes})
+        };
         if meta != last_meta {
             frame
                 .as_object_mut()
@@ -153,7 +151,7 @@ async fn socket(mut socket: WebSocket, app: App, session_key: Option<String>) {
             frame["fxIntegers"] = json!(ints);
         }
         last.epoch = s.epoch;
-        drop(s);
+        drop(shared);
         let result = tokio::time::timeout(
             Duration::from_secs(3),
             socket.send(Message::Text(frame.to_string().into())),
@@ -170,38 +168,220 @@ struct Web {
     app: App,
     tls: bool,
     demo: bool,
+    // Both listeners advertise the LAN URL for invitations, including when
+    // the admin has opened the console using the local-only address.
+    public: SocketAddr,
 }
 
-async fn pair(AxumState(web): AxumState<Web>, Json(body): Json<Value>) -> Response {
-    match web.app.db.exchange(body["code"].as_str().unwrap_or("")) {
+impl Web {
+    fn cookie(&self) -> String {
+        if self.demo {
+            format!("xr_demo_{}", self.public.port())
+        } else {
+            "xr_session".into()
+        }
+    }
+
+    fn session(&self, headers: &HeaderMap) -> Option<BrowserSession> {
+        let cookie = self.cookie();
+        let token = headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| {
+                v.split(';')
+                    .filter_map(|s| s.trim().split_once('='))
+                    .find(|(k, _)| *k == cookie)
+            })
+            .map(|(_, value)| value);
+        match token {
+            Some(value) => self.app.db.browser(value, !self.tls),
+            None if self.demo => Some(BrowserSession::demo()),
+            _ => None,
+        }
+    }
+
+    fn set_cookie(&self, token: &str) -> Response {
+        let secure = if self.tls { "; Secure" } else { "" };
+        let duration = if token.is_empty() { 0 } else { 2592000 };
+        let cookie = format!(
+            "{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={duration}{secure}",
+            self.cookie()
+        );
+        ([(header::SET_COOKIE, cookie)], Json(json!({}))).into_response()
+    }
+
+    fn base_url(&self) -> String {
+        let protocol = if self.public.ip().is_loopback() {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{protocol}://{}/", self.public)
+    }
+}
+
+async fn pair(
+    AxumState(web): AxumState<Web>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    match web
+        .app
+        .db
+        .exchange(body["code"].as_str().unwrap_or(""), !web.tls)
+    {
         Ok(token) => {
-            let secure = if web.tls { "; Secure" } else { "" };
-            let cookie = format!(
-                "xr_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000{secure}"
-            );
-            ([(header::SET_COOKIE, cookie)], Json(json!({}))).into_response()
+            if let Some(old) = web.session(&headers)
+                && old.id != "demo"
+            {
+                let _ = web.app.db.revoke_browser(&old.id);
+            }
+            web.set_cookie(&token)
         }
         Err(e) => error(StatusCode::UNAUTHORIZED, e),
     }
 }
-async fn state(AxumState(web): AxumState<Web>) -> Json<State> {
-    Json(web.app.state.read().await.clone())
+
+async fn leave(
+    AxumState(web): AxumState<Web>,
+    headers: HeaderMap,
+    Json(_): Json<Value>,
+) -> Response {
+    if let Some(user) = web.session(&headers)
+        && user.id != "demo"
+    {
+        let _ = web.app.db.revoke_browser(&user.id);
+    }
+    web.set_cookie("")
 }
-async fn command(AxumState(web): AxumState<Web>, Json(body): Json<Value>) -> Response {
-    match web.app.command(None, body).await {
+
+async fn state(
+    AxumState(web): AxumState<Web>,
+    Extension(user): Extension<BrowserSession>,
+) -> Json<Value> {
+    let mut snapshot = {
+        let source = web.app.state.read().await;
+        user.monitor_view(&source).unwrap_or_else(|| source.clone())
+    };
+    if user.role != "admin" {
+        snapshot.agents.clear();
+        snapshot.viewers.clear();
+        snapshot.pending.clear();
+        snapshot.activity.clear();
+        snapshot.armed = false;
+    }
+    let mut value = json!(snapshot);
+    value["session"] = json!(user);
+    Json(value)
+}
+
+async fn command(
+    AxumState(web): AxumState<Web>,
+    Extension(user): Extension<BrowserSession>,
+    Json(body): Json<Value>,
+) -> Response {
+    let action = body["action"].as_str().unwrap_or_default();
+    if !user.allows(action) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "This session cannot perform that action",
+        );
+    }
+    match web.app.browser_command(&user, body).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => error(StatusCode::BAD_REQUEST, e),
     }
 }
+
 async fn upgrade(
     AxumState(web): AxumState<Web>,
-    headers: HeaderMap,
+    Extension(user): Extension<BrowserSession>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let key = session(&headers).filter(|_| !web.demo).map(String::from);
     ws.max_message_size(1024)
-        .on_upgrade(move |client| socket(client, web.app, key))
+        .on_upgrade(move |client| socket(client, web.app, user))
 }
+
+async fn sessions(AxumState(web): AxumState<Web>) -> Response {
+    match web.app.db.browser_sessions() {
+        Ok(rows) => {
+            Json(json!({"sessions":rows,"url":web.base_url(),"lan":!web.public.ip().is_loopback()}))
+                .into_response()
+        }
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+// Encode the invitation locally. Only numeric SVG path coordinates cross
+// the API. The four-module quiet zone is included in the view box.
+fn qr(url: &str) -> Result<Value> {
+    use std::fmt::Write;
+    let code = qrcode::QrCode::new(url.as_bytes())?;
+    let width = code.width();
+    let mut path = String::new();
+    for y in 0..width {
+        for x in 0..width {
+            if code[(x, y)] == qrcode::Color::Dark {
+                write!(path, "M{} {}h1v1h-1z", x + 4, y + 4)?;
+            }
+        }
+    }
+    Ok(json!({"path":path,"size":width+8}))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Invite {
+    name: String,
+    role: String,
+    bus: Option<u8>,
+}
+async fn invite(
+    AxumState(web): AxumState<Web>,
+    Extension(admin): Extension<BrowserSession>,
+    Json(request): Json<Invite>,
+) -> Response {
+    if let Some(bus) = request.bus
+        && !crate::sessions::unlinked(bus, &web.app.state.read().await.values)
+    {
+        return error(StatusCode::BAD_REQUEST, "Choose an unlinked monitor bus");
+    }
+    if admin.id != "demo" && !web.app.db.browser_active(&admin.id) {
+        return error(StatusCode::UNAUTHORIZED, "Pair this device");
+    }
+    match web.app.db.invite(&request.name, &request.role, request.bus) {
+        Ok(invite) => {
+            let url = format!("{}#join={}", web.base_url(), invite.code);
+            match qr(&url) {
+                Ok(qr) => Json(json!({
+                    "id": invite.id, "expires": invite.expires,
+                    "code": invite.code, "url": url, "qr": qr
+                }))
+                .into_response(),
+                Err(e) => {
+                    let _ = web.app.db.revoke_browser(&invite.id);
+                    error(StatusCode::INTERNAL_SERVER_ERROR, e)
+                }
+            }
+        }
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn revoke(
+    AxumState(web): AxumState<Web>,
+    Extension(user): Extension<BrowserSession>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if id == user.id {
+        return error(StatusCode::BAD_REQUEST, "Use Leave session on this device");
+    }
+    match web.app.db.revoke_browser(&id) {
+        Ok(()) => Json(json!({})).into_response(),
+        Err(e) => error(StatusCode::NOT_FOUND, e),
+    }
+}
+
 async fn files(uri: axum::http::Uri) -> Response {
     let path = match uri.path() {
         "/" => "index.html",
@@ -253,13 +433,19 @@ async fn authorize(
             return error(StatusCode::UNAUTHORIZED, "Agent token required");
         };
         req.extensions_mut().insert(agent);
-    } else if !web.demo
-        && (path == "/ws" || (path.starts_with("/api/") && path != "/api/pair"))
-        && session(req.headers())
-            .and_then(|token| db.authenticate("browser", token))
-            .is_none()
+    } else if path == "/ws"
+        || (path.starts_with("/api/") && !matches!(path, "/api/pair" | "/api/leave"))
     {
-        return error(StatusCode::UNAUTHORIZED, "Pair this device");
+        let Some(user) = web.session(req.headers()) else {
+            return error(StatusCode::UNAUTHORIZED, "Pair this device");
+        };
+        if path.starts_with("/api/sessions") && user.role != "admin" {
+            return error(
+                StatusCode::FORBIDDEN,
+                "Only the host admin manages browser sessions",
+            );
+        }
+        req.extensions_mut().insert(user);
     }
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
@@ -270,7 +456,18 @@ async fn authorize(
 }
 
 pub(crate) fn router(app: App, listen: SocketAddr, mcp_only: bool, demo: bool) -> Router {
+    router_for(app, listen, listen, mcp_only, demo)
+}
+
+fn router_for(
+    app: App,
+    listen: SocketAddr,
+    public: SocketAddr,
+    mcp_only: bool,
+    demo: bool,
+) -> Router {
     let web = Web {
+        public,
         tls: !listen.ip().is_loopback(),
         app: app.clone(),
         demo,
@@ -278,6 +475,9 @@ pub(crate) fn router(app: App, listen: SocketAddr, mcp_only: bool, demo: bool) -
     let console = if !mcp_only {
         Router::new()
             .route("/api/pair", post(pair))
+            .route("/api/leave", post(leave))
+            .route("/api/sessions", get(sessions).post(invite))
+            .route("/api/sessions/{id}", delete(revoke))
             .route("/api/state", get(state))
             .route("/api/command", post(command))
             .route("/ws", get(upgrade))
@@ -324,7 +524,7 @@ pub async fn serve(
         Some((
             cfg,
             local_listener,
-            router(app.clone(), local, mcp_only, demo),
+            router_for(app.clone(), local, listen, mcp_only, demo),
         ))
     } else {
         None
@@ -346,7 +546,7 @@ pub async fn serve(
         if let Some(token) = &demo_token {
             println!("Ephemeral MCP token: {token}");
         } else if let Some(code) = &code {
-            println!("One-time browser pairing code (5 min): {code}");
+            println!("Local admin code (5 min, host browser only): {code}");
         }
         println!(
             "XR Mix {}://{listen}{}",
@@ -453,11 +653,11 @@ mod tests {
         let origin = "http://127.0.0.1:8787";
         let r = router(app.clone(), host.parse().unwrap(), false, false);
         let code = app.db.pair().unwrap();
-        let token = app.db.exchange(&code).unwrap();
-        assert!(app.db.exchange(&code).is_err());
+        let token = app.db.exchange(&code, true).unwrap();
+        assert!(app.db.exchange(&code, true).is_err());
         let cookie = format!("xr_session={token}");
         let next_code = app.db.pair().unwrap();
-        let other = format!("xr_session={}", app.db.exchange(&next_code).unwrap());
+        let other = format!("xr_session={}", app.db.exchange(&next_code, true).unwrap());
         assert_ne!(cookie, other);
         for (request, status) in [
             (get_request(host, origin, ""), 401),
@@ -483,6 +683,94 @@ mod tests {
             404
         );
     }
+    #[tokio::test]
+    async fn admin_invites_from_loopback_use_lan_address_and_guest_permissions() -> Result<()> {
+        use axum::body::to_bytes;
+        let app = test_app().await;
+        let local: SocketAddr = "127.0.0.1:8787".parse()?;
+        let lan: SocketAddr = "192.0.2.20:8787".parse()?;
+        let host = router_for(app.clone(), local, lan, false, false);
+        let remote = router(app.clone(), lan, false, false);
+        let request = |addr: SocketAddr, path: &str, cookie: &str, body: Value| {
+            Request::post(path)
+                .header(header::HOST, addr.to_string())
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, cookie)
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let cookie = |response: &Response| {
+            response.headers()[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+
+        let code = json!({"code":app.db.pair()?});
+        let denied = remote
+            .clone()
+            .oneshot(request(lan, "/api/pair", "", code.clone()))
+            .await?;
+        assert_eq!(denied.status(), 401);
+        let result = host
+            .clone()
+            .oneshot(request(local, "/api/pair", "", code))
+            .await?;
+        let admin = cookie(&result);
+        let invite = json!({"name":"Lee","role":"monitor","bus":2});
+        let result = host
+            .clone()
+            .oneshot(request(local, "/api/sessions", &admin, invite.clone()))
+            .await?;
+        assert_eq!(result.status(), 200);
+        let details: Value = serde_json::from_slice(&to_bytes(result.into_body(), 65536).await?)?;
+        let code = details["code"].as_str().unwrap();
+        assert_eq!(details["url"], format!("https://{lan}/#join={code}"));
+        let result = remote
+            .clone()
+            .oneshot(request(lan, "/api/pair", "", json!({"code":code})))
+            .await?;
+        let guest = cookie(&result);
+        assert!(
+            result.headers()[header::SET_COOKIE]
+                .to_str()?
+                .contains("; Secure")
+        );
+        let result = remote
+            .clone()
+            .oneshot(request(lan, "/api/sessions", &guest, invite))
+            .await?;
+        assert_eq!(result.status(), 403);
+        let result = remote
+            .clone()
+            .oneshot(request(
+                lan,
+                "/api/command",
+                &guest,
+                json!({"action":"arm"}),
+            ))
+            .await?;
+        assert_eq!(result.status(), 403);
+        let req = Request::get("/api/sessions")
+            .header(header::HOST, local.to_string())
+            .header(header::COOKIE, &admin)
+            .body(Body::empty())?;
+        let result = host.clone().oneshot(req).await?;
+        let raw = String::from_utf8(to_bytes(result.into_body(), 65536).await?.to_vec())?;
+        assert!(raw.contains("Lee") && !raw.contains(code) && !raw.contains("#join="));
+        let req = Request::delete(format!("/api/sessions/{}", details["id"].as_str().unwrap()))
+            .header(header::HOST, local.to_string())
+            .header(header::COOKIE, &admin)
+            .body(Body::empty())?;
+        assert_eq!(host.oneshot(req).await?.status(), 200);
+        let req = get_request(&lan.to_string(), &format!("https://{lan}"), &guest);
+        assert_eq!(remote.oneshot(req).await?.status(), 401);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn observer_cannot_adjust_an_armed_console() {
         let app = test_app().await;

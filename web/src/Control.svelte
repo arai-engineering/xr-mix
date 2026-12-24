@@ -27,7 +27,7 @@
   let pending: Promise<unknown> | undefined
   const quantize = (v:number) => steps ? Math.round(v*(steps-1))/(steps-1) : v
   const send = (v:number) => write ? write(quantize(v)) : set(path,v,warning)
-  let disabled = $derived(unavailable || !writable() || !defined(path))
+  let disabled = $derived(unavailable || !writable(path) || !defined(path))
   $effect(() => {
     if (disabled || (active && path !== active.path)) cancel()
   })

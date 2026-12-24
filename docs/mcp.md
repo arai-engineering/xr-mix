@@ -31,7 +31,7 @@ Both `serve` and `serve --mcp-only` open the supervisor in an interactive termin
 
 ### Expiration and unattended use
 
-- **Write permission** starts disarmed. Use **W**, the browser's Agents page or `xr-mix arm` to allow edits for 15 minutes. This applies to every control-capable agent. Read-only agents stay read-only. Ordinary edits can take effect immediately. A disconnect also disarms control.
+- **Write permission** starts disarmed. Use **W**, the host admin's Agents page or `xr-mix arm` to allow edits for 15 minutes. This applies to every control-capable agent. Read-only agents stay read-only. Ordinary edits can take effect immediately. A disconnect also disarms control.
 - **Guarded requests** include preamp changes, routing and scene recalls. A pending ID means the request awaits the operator. It expires after two minutes or earlier if write permission ends or the token is replaced, revoked or expires. The server rechecks the proposal against current mixer state before applying it.
 - **Agent credentials** expire after 90 days. Rotate a credential by issuing a new one with the same name or revoke it with `xr-mix revoke studio`. Use `xr-mix agent observer --read-only` for inspection only. Keep live tokens out of URLs, prompts and version control.
 - **Plain terminals** can use `serve --mcp-only --no-tui` with `arm`, `disarm`, `pending`, `approve ID` and `reject ID` on standard input. Redirected input or output also selects plain mode. Run `xr-mix disarm` with the same home in a separate terminal to interrupt a live batch. The demo has its own in-memory store, so use its terminal directly.
