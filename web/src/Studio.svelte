@@ -1,15 +1,13 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
-  import { ArrowRight, ShieldCheck, RotateCcw, Activity, Link2 } from '@lucide/svelte'
-  import { mixer, name, ui, channels, returns, command, number, select, writable, color,
-    clamp, position, signed, db, pad, levels, type Change } from './mixer.svelte'
+  import { ArrowRight, ShieldCheck, Link2 } from '@lucide/svelte'
+  import Soundcheck from './Soundcheck.svelte'
+  import { mixer, name, channels, returns, command, number, writable, color,
+    position, signed, db, pad, type Change } from './mixer.svelte'
 
   let pair = $state(1)
   let tap = $state(1)
   let selection = $state<string[]>([])
   let level = $state(-24)
-  let peaks = $state(channels.map(()=>-128))
-  let clips = $state(channels.map(()=>0))
   let busy = $state(false)
 
   const pairs=[1,3]
@@ -31,19 +29,7 @@
   let grouped = $derived(number('/config/buslink/'+pair+'-'+(pair+1))===1)
   let chosen = $derived(groups.filter(g=>selection.includes(g[0]) && !g.some(blocked)).flat())
   let busOn = $derived([pair,pair+1].some(n=>number(bus(n)+'/mix/on')===1))
-  let max = $derived(Math.max(...peaks))
-
-  onMount(()=>{
-    const timer=setInterval(()=>{
-      if (!mixer.connected || !ui.online) return
-      for (let i=0;i<16;i++){
-        const sample=mixer.meters['1']?.[i]??-128
-        if (sample>peaks[i]) peaks[i]=sample
-        if (sample>=-0.1) clips[i]++
-      }
-    },50)
-    return ()=>clearInterval(timer)
-  })
+  const protectedAux = $derived([...new Set(mixer.profile?.loops?.map(([,dest])=>dest.split('/').pop()))].sort())
 
   async function apply(clear:boolean) {
     if (!ready || !grouped || (!clear && !chosen.length)) return
@@ -115,34 +101,19 @@
       <button class="primary" disabled={!ready||!grouped||!chosen.length} onclick={()=>apply(false)}>Replace sends</button>
     </div>
   </div>
-  {#if !grouped}<p>Link buses {pair} and {pair+1} to use the stereo builder.</p>
-  {:else if !mixer.profile?.loops?.length}<p>Check your external return connections before raising sends. No external return profile is loaded.</p>
-  {:else}<p>Select instruments for a direct feed, returns for wet-only, or both for a blend. Existing sends to this pair will be replaced.</p>{/if}
+  <p>
+    {#if protectedAux.length}
+      <strong>Profile loaded · Return guard configured for AUX {protectedAux.join(', ')}.</strong>
+      Verify the physical cables match the profile.
+    {:else}
+      <strong class="hot">{mixer.profile?'Profile loaded without external returns.':'No studio profile loaded.'}</strong>
+      Check external returns before raising sends. External feedback paths are unguarded.
+    {/if}
+    {#if !grouped}Link buses {pair} and {pair+1} to use the stereo builder.
+    {:else}Choose instruments for a direct feed, returns for wet-only, or both for a blend. This replaces existing sends to the pair.{/if}
+  </p>
 </section>
-<section class="card">
-  <div class="row">
-    <div class="line"><Activity size={18}/><h2>Gain staging</h2></div>
-    <div class="line">
-      <code>Peak {max<=-90?'—':signed(max)+' dBFS'}</code>
-      <button onclick={()=>{peaks.fill(-128);clips.fill(0)}}><RotateCcw size={14}/>Reset</button>
-    </div>
-  </div>
-  <p>Play the loudest section. Watch the pre-fader peaks and open a strip to adjust gain. The shaded range marks −18 to −12 dBFS. History starts when you open this view.</p>
-  <div class="levels">
-    {#each channels as id,i}
-      {const p = $derived(peaks[i])}
-      {const v = $derived(levels(id)[0]??-128)}
-      <button class="channel" onclick={()=>select(id,'Config')}>
-        <small>{pad(i+1)}</small><b>{name(id)}</b>
-        <span class="meter">
-          <i style:width={clamp(1+v/60)*100+'%'}></i>
-          <em style:left={clamp(1+p/60)*100+'%'}></em>
-        </span>
-        <code class={{hot: p>-6}}>{clips[i]?'CLIP ×'+clips[i]:p<=-90?'—':signed(p)}</code>
-      </button>
-    {/each}
-  </div>
-</section>
+<Soundcheck/>
 <style>
   .route{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:#12181e;border:1px solid #303944;padding:12px;border-radius:6px;color:#a6b0bd}
   .route strong{color:var(--cyan);font-size:13px}
@@ -153,12 +124,6 @@
   .tiles span{font:500 10px var(--mono);color:#afb6c4}
   .tiles .active{background:color-mix(in srgb,var(--tint) 17%,#15191c);border-color:var(--tint)}
   input{accent-color:var(--cyan);padding:0}
-  .levels{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(410px,100%),1fr));gap:4px}
-  .channel{display:grid;gap:8px;grid-template-columns:18px 90px 1fr 62px;background:#191e23;border-color:#31373c;text-align:left}
-  .channel b{overflow:hidden;text-overflow:ellipsis}
-  .meter{height:9px;position:relative;background:linear-gradient(to right,#0e1216 70%,#254543 70% 80%,#0e1216 80%)}
-  .meter i{height:100%;display:block;background:var(--cyan)}
-  .meter em{position:absolute;background:white;width:2px;inset-block:0}
   code{text-align:right;font-size:11px}
   .hot{color:#ff8868}
 </style>

@@ -1,4 +1,4 @@
-use crate::{Agent, App, Change, State, Values, params, store};
+use crate::{Agent, App, Change, State, Values, fx, params, store};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -108,7 +108,7 @@ fn check_routes(s: &State, v: &Values) -> Result<()> {
     Ok(())
 }
 
-pub fn validate(s: &State, changes: &[Change]) -> Result<bool> {
+pub fn validate(s: &State, changes: &[Change]) -> Result<(bool, Values)> {
     ensure!(s.connected, "Mixer is offline or synchronizing");
     ensure!(
         !changes.is_empty() && changes.len() <= 5000,
@@ -117,7 +117,7 @@ pub fn validate(s: &State, changes: &[Change]) -> Result<bool> {
     let mut guarded = false;
     let mut route = None;
     for c in changes {
-        params::validate(c)?;
+        params::validate(c, &s.values)?;
         let p = &c.path;
         ensure!(
             s.values.contains_key(p),
@@ -130,19 +130,6 @@ pub fn validate(s: &State, changes: &[Change]) -> Result<bool> {
                     .as_str()
                     .is_some_and(|name| !name.trim().is_empty()),
                 "Only existing named snapshots can be renamed"
-            );
-        }
-        if p.starts_with("/fx/") && p.contains("/par/") {
-            let slot = p.split("/par/").next().unwrap();
-            ensure!(
-                s.values[p].is_f64(),
-                "Unsupported discrete effect parameter"
-            );
-            ensure!(
-                !changes
-                    .iter()
-                    .any(|change| change.path == format!("{slot}/type")),
-                "Read the new effect before editing its parameters"
             );
         }
         if p.ends_with("/phantom") && c.value == 1 {
@@ -189,7 +176,7 @@ pub fn validate(s: &State, changes: &[Change]) -> Result<bool> {
             }
         }
     }
-    Ok(guarded)
+    Ok((guarded, fx::snapshot(changes, &[], &s.values)?))
 }
 
 impl App {
@@ -254,10 +241,13 @@ impl App {
                 };
                 values.retain(|p, _| params::scene_safe(p));
                 for (p, v) in &values {
-                    params::validate(&Change {
-                        path: p.clone(),
-                        value: v.clone(),
-                    })?;
+                    params::validate(
+                        &Change {
+                            path: p.clone(),
+                            value: v.clone(),
+                        },
+                        &values,
+                    )?;
                 }
                 if let Some(allowed) = &permit {
                     allowed.check()?;
@@ -323,13 +313,21 @@ impl App {
         }
         let n = changes.len();
         if n > 0 {
-            let guarded = validate(&state, &changes).inspect_err(|_| {
+            let (guarded, fx) = validate(&state, &changes).inspect_err(|_| {
                 if action == "approve" {
                     let _ = self
                         .db
                         .mcp_audit(&format!("{who} · approval blocked during validation"));
                 }
-            })? || action == "recall";
+            })?;
+            let guarded = guarded || action == "recall";
+            if action == "set" && agent.is_none() {
+                ensure!(
+                    fx.iter()
+                        .all(|(path, value)| !path.ends_with("/type") || value == &body["fxType"]),
+                    "FX algorithm changed. Read the new effect first."
+                );
+            }
             if action == "validate" {
                 return Ok(json!({"valid":true,"requires_approval":guarded}));
             }
@@ -339,10 +337,11 @@ impl App {
                 };
                 ensure!(state.pending.len() < 16, "Review pending proposals first");
                 let id = store::secret();
-                let before = changes
+                let mut before: Values = changes
                     .iter()
                     .map(|c| (c.path.clone(), state.values[&c.path].clone()))
                     .collect();
+                before.extend(fx);
                 let epoch = state.epoch;
                 state.pending.push(Proposal {
                     id: id.clone(),
@@ -364,7 +363,7 @@ impl App {
             }
             drop(state);
             let supervised = permit.is_some();
-            let result = self.driver.apply_checked(changes, permit).await;
+            let result = self.driver.apply_checked(changes, permit, fx).await;
             let message = match &result {
                 Ok(()) => format!("{who} · set {first} ({n})"),
                 Err(e) if e.is::<crate::driver::Stopped>() => format!("{who} · {e}"),
@@ -394,6 +393,59 @@ mod tests {
             path: format!("/ch/{n:02}/mix/{bus:02}/level"),
             value: json!(level),
         }
+    }
+
+    #[tokio::test]
+    async fn fx_parameters_follow_the_observed_algorithm() -> Result<()> {
+        let app = test_app().await;
+        let level = "/fx/1/par/01";
+        let algorithm = "/fx/1/type";
+        let mut edit = json!({"action":"set","changes":[{"path":level,"value":1}]});
+        assert!(app.command(None, edit.clone()).await.is_err());
+        edit["fxType"] = json!(1);
+        assert!(app.command(None, edit.clone()).await.is_err());
+        edit["fxType"] = json!(2);
+        for endpoint in [0, 1] {
+            edit["changes"][0]["value"] = json!(endpoint);
+            app.command(None, edit.clone()).await?;
+            assert!(app.state.read().await.values[level].is_f64());
+        }
+        let switch = json!({"path":algorithm,"value":10});
+        let mut mixed = edit.clone();
+        mixed["confirm"] = json!(true);
+        mixed["changes"]
+            .as_array_mut()
+            .unwrap()
+            .push(switch.clone());
+        assert!(app.command(None, mixed).await.is_err());
+
+        // Approval cannot move to another algorithm with the same level.
+        app.db.issue("agent", "studio", "secret", 300)?;
+        app.db.arm(true)?;
+        edit["changes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path":"/headamp/01/gain","value":0.2}));
+        let id = app.command(app.db.identify("secret"), edit).await?["pending"].clone();
+        app.command(
+            None,
+            json!({"action":"set","changes":[switch],"confirm":true}),
+        )
+        .await?;
+        app.command(
+            None,
+            json!({"action":"set","fxType":10,"changes":[{"path":level,"value":1}]}),
+        )
+        .await?;
+        assert!(
+            app.command(None, json!({"action":"approve","id":id,"confirm":true}))
+                .await
+                .is_err()
+        );
+        let s = app.state.read().await;
+        assert_eq!(s.values["/fx/1/par/03"], json!(0));
+        assert!(!s.values.contains_key("/fx/1/par/16"));
+        Ok(())
     }
 
     #[tokio::test]

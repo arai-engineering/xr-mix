@@ -1,6 +1,6 @@
 //! A single owner of the X AIR socket. The console sends GET responses,
 //! unsolicited /xremote changes and meter blobs to the same ephemeral port.
-use crate::{Change, State, params, store::Permit};
+use crate::{Change, State, Values, fx, params, store::Permit};
 use anyhow::{Context, Result, bail, ensure};
 use rosc::{OscMessage, OscPacket, OscType, decoder, encoder};
 use serde_json::{Value, json};
@@ -17,6 +17,7 @@ type Session = Option<mpsc::Sender<Batch>>;
 struct Batch {
     changes: Vec<Change>,
     permit: Option<Permit>,
+    fx: Values,
     result: oneshot::Sender<Result<()>>,
 }
 
@@ -54,10 +55,15 @@ pub struct Driver(watch::Receiver<Session>);
 
 impl Driver {
     pub async fn apply(&self, changes: Vec<Change>) -> Result<()> {
-        self.apply_checked(changes, None).await
+        self.apply_checked(changes, None, Values::new()).await
     }
 
-    pub async fn apply_checked(&self, changes: Vec<Change>, permit: Option<Permit>) -> Result<()> {
+    pub async fn apply_checked(
+        &self,
+        changes: Vec<Change>,
+        permit: Option<Permit>,
+        fx: Values,
+    ) -> Result<()> {
         // Each session owns a separate queue. Previously queued writes can
         // never be consumed by a new connection, even across a fast restart.
         let sender = self
@@ -66,13 +72,14 @@ impl Driver {
             .clone()
             .context("Mixer offline or syncing")?;
         for change in &changes {
-            params::validate(change)?;
+            params::validate(change, &fx)?;
         }
         let (result, rx) = oneshot::channel();
         sender
             .try_send(Batch {
                 changes,
                 permit,
+                fx,
                 result,
             })
             .map_err(|_| anyhow::anyhow!("Mixer offline or busy"))?;
@@ -291,7 +298,7 @@ impl<'a> Live<'a> {
                 }
                 Some(batch) = requests.recv(), if !syncing => {
                     if !batch.result.is_closed() {
-                        let result = live.apply(&batch.changes, batch.permit.as_ref()).await;
+                        let result = live.apply(&batch.changes, batch.permit.as_ref(), &batch.fx).await;
                         let failed = result.as_ref().is_err_and(|e| !e.is::<Stopped>());
                         let _ = batch.result.send(result);
                         if failed {
@@ -401,21 +408,25 @@ impl<'a> Live<'a> {
         Ok(None)
     }
 
-    async fn apply(&mut self, changes: &[Change], permit: Option<&Permit>) -> Result<()> {
+    async fn apply(
+        &mut self,
+        changes: &[Change],
+        permit: Option<&Permit>,
+        fx: &Values,
+    ) -> Result<()> {
         for (i, c) in changes.iter().enumerate() {
             self.maintain().await?;
-            let arg = params::encode(c)?;
-            {
+            let arg = {
                 let state = self.state.read().await;
-                let old = state
-                    .values
-                    .get(&c.path)
-                    .with_context(|| format!("No current value for {}", c.path))?;
                 ensure!(
-                    !c.path.contains("/par/") || old.is_f64(),
-                    "Unsupported FX parameter type"
+                    state.values.contains_key(&c.path),
+                    "No current value for {}",
+                    c.path
                 );
-            }
+                fx::check_algorithm(&c.path, fx, &state.values)?;
+                params::encode(c, &state.values)?
+            };
+            let float = matches!(arg, OscType::Float(_));
             // Check after any wait for a writable socket. WouldBlock means no
             // packet was sent. Never resend a SET that reached the socket.
             let packet = message(&c.path, vec![arg])?;
@@ -429,14 +440,19 @@ impl<'a> Live<'a> {
                 }
             }
             // Always finish readback for an already transmitted write.
-            self.verify(c)
+            self.verify(c, float)
                 .await
                 .with_context(|| format!("{} unverified after {i} successful changes", c.path))?;
+            if c.path.contains("/par/") {
+                let state = self.state.read().await;
+                fx::check_algorithm(&c.path, fx, &state.values)?;
+                params::validate(c, &state.values)?;
+            }
         }
         Ok(())
     }
 
-    async fn verify(&mut self, change: &Change) -> Result<()> {
+    async fn verify(&mut self, change: &Change, float: bool) -> Result<()> {
         // The mixer itself propagates linked controls. Read the other
         // halves without assuming their values or sending any further SETs.
         let cutting = (change.path.ends_with("/level") || change.path.ends_with("/grpon"))
@@ -451,7 +467,8 @@ impl<'a> Live<'a> {
             while let Ok(msg) = time::timeout_at(deadline, receive(&self.socket)).await {
                 if let Some(actual) = self.observe(msg?).await?
                     && ((!cutting && actual.path != change.path)
-                        || matches_readback(change, &actual.value))
+                        || (actual.value.is_f64() == float
+                            && matches_readback(change, &actual.value)))
                 {
                     pending.retain(|path| *path != actual.path);
                     if pending.is_empty() {
@@ -503,8 +520,6 @@ fn matches_readback(change: &Change, actual: &Value) -> bool {
     };
     (want - got).abs() <= tolerance
 }
-
-type Values = BTreeMap<String, Value>;
 
 fn demo_values() -> Values {
     let mut values = params::defaults();
@@ -614,7 +629,33 @@ fn demo_values() -> Values {
         }
     }
     for (n, id) in [2, 10, 43, 38].into_iter().enumerate() {
-        values.insert(format!("/fx/{}/type", n + 1), json!(id));
+        fx::reset_demo(&mut values, &format!("/fx/{}", n + 1), id);
+    }
+    // Give the four demo faceplates distinct, illustrative settings. Nothing
+    // here is a factory preset or a starting point for the live console.
+    for (slot, row) in [
+        (
+            1,
+            json!([
+                0.14, 0.38, 0.6, 0.75, 0.84, 0.5, 0.58, 0.8, 0.5, 0.68, 0.36, 0.2, 0.08, 0.12,
+                0.59, 0.56
+            ]),
+        ),
+        (
+            2,
+            json!([0.42, 0.125, 1, 4, 2, 0.5, 0.64, 0.8, 0.72, 0.32, 0.24, 0.68]),
+        ),
+        (
+            3,
+            json!([
+                0, 0.65, 0.37, 0.2, 0.5, 0.75, 0.5, 0, 0.5, 0.68, 0.6, 0.4, 0.625, 0.5
+            ]),
+        ),
+        (4, json!([0.0, 0.944, 0.22, 0.4, 0.3, 0.48, 1, 0])),
+    ] {
+        for (i, value) in row.as_array().unwrap().iter().enumerate() {
+            values.insert(format!("/fx/{slot}/par/{:02}", i + 1), value.clone());
+        }
     }
     for (path, value) in [
         ("/routing/main/02/src", json!(1)),
@@ -690,7 +731,17 @@ pub(crate) fn linked_paths(path: &str, values: &Values) -> Vec<String> {
 }
 
 fn demo_apply(values: &mut Values, change: Change) {
-    let Change { path, value } = change;
+    let Change { path, mut value } = change;
+    if path.starts_with("/fx/")
+        && let Some(slot) = path.strip_suffix("/type")
+    {
+        fx::reset_demo(values, slot, value.as_u64().unwrap() as usize);
+        return;
+    }
+    // Browser JSON encodes the endpoints of normalized sliders as integers.
+    if path.contains("/par/") && values[&path].is_f64() {
+        value = json!(value.as_f64().unwrap());
+    }
     for peer in linked_paths(&path, values) {
         values.insert(peer, value.clone());
     }
@@ -845,7 +896,12 @@ fn demo_levels(s: &mut State, t: f32) {
     .collect();
 }
 
-async fn demo_batch(state: &Shared, changes: Vec<Change>, permit: Option<&Permit>) -> Result<()> {
+async fn demo_batch(
+    state: &Shared,
+    changes: Vec<Change>,
+    permit: Option<&Permit>,
+    fx: &Values,
+) -> Result<()> {
     let mut s = state.write().await;
     for (i, change) in changes.into_iter().enumerate() {
         if i > 0 && permit.is_some() {
@@ -856,6 +912,8 @@ async fn demo_batch(state: &Shared, changes: Vec<Change>, permit: Option<&Permit
             s = state.write().await;
         }
         check_write(permit, i)?;
+        fx::check_algorithm(&change.path, fx, &s.values)?;
+        params::validate(&change, &s.values)?;
         demo_apply(&mut s.values, change);
     }
     Ok(())
@@ -882,7 +940,7 @@ async fn demo(state: Shared, active: watch::Sender<Session>) {
             _ = active.closed() => break,
             Some(batch) = requests.recv() => {
                 if batch.result.is_closed() {continue;}
-                let result = demo_batch(&state, batch.changes, batch.permit.as_ref()).await;
+                let result = demo_batch(&state, batch.changes, batch.permit.as_ref(), &batch.fx).await;
                 let _ = batch.result.send(result);
             }
             _ = tick.tick() => {
@@ -969,10 +1027,14 @@ mod tests {
             assert!(s.demo && s.connected);
             for (p, v) in &s.values {
                 if params::writable(p) && !p.starts_with("/-snap/") {
-                    params::validate(&set(p, v.clone()))?;
+                    params::validate(&set(p, v.clone()), &s.values)?;
                 }
             }
-            assert_eq!(s.values.len(), params::paths().len());
+            assert!(
+                params::paths()
+                    .iter()
+                    .all(|p| p.contains("/par/") || s.values.contains_key(p))
+            );
             for (key, n) in BANKS {
                 assert_eq!(s.meters[key].len(), n);
             }
@@ -1036,9 +1098,10 @@ mod tests {
             ..State::default()
         }));
         let changes = vec![set("/lr/mix/on", json!(0)), set("/lr/mix/on", json!(1))];
+        let fx = Values::new();
         let (result, revoke) = tokio::join!(
             biased;
-            demo_batch(&state, changes, Some(&permit)),
+            demo_batch(&state, changes, Some(&permit), &fx),
             async { db.revoke("Bot") }
         );
         revoke?;
@@ -1097,6 +1160,19 @@ mod tests {
                         db.arm(false)?;
                         values.insert(msg.addr, json!(0));
                     }
+                    path if path.starts_with("/fx/") && !msg.args.is_empty() => {
+                        let expected = match path {
+                            "/fx/1/type" => OscType::Int(10),
+                            "/fx/1/par/03" => OscType::Int(2),
+                            "/fx/1/par/01" => OscType::Float(1.0),
+                            _ => bail!("Unexpected FX write to {path}"),
+                        };
+                        assert_eq!(msg.args, vec![expected.clone()]);
+                        demo_apply(
+                            &mut values,
+                            set(path, params::decode(path, &expected).unwrap()),
+                        );
+                    }
                     path if !msg.args.is_empty() => {
                         assert_eq!(path, "/ch/09/mix/fader");
                         writes += 1;
@@ -1104,11 +1180,14 @@ mod tests {
                         // Deliberately unequal values to test real peer readback.
                         values.insert("/ch/10/mix/fader".into(), json!(0.69));
                     }
-                    path if params::writable(path) && !path.starts_with("/-snap/") => {
+                    path if params::writable(path)
+                        && !path.starts_with("/-snap/")
+                        && values.contains_key(path) =>
+                    {
                         send(
                             &socket,
                             path,
-                            vec![params::encode(&set(path, values[path].clone()))?],
+                            vec![params::encode(&set(path, values[path].clone()), &values)?],
                         )
                         .await?;
                         if path == "/ch/10/mix/fader" && writes > 0 {
@@ -1134,9 +1213,27 @@ mod tests {
                 assert_eq!(s.model, "XR16W");
                 assert_eq!(s.meters["4"].len(), 100);
             }
+            // A type switch clears the old shape. Wait for the new slot
+            // to report a discrete choice and a normalized float.
+            driver.apply(vec![set("/fx/1/type", json!(10))]).await?;
+            let choice = "/fx/1/par/03";
+            let time = "/fx/1/par/01";
+            let edits = vec![set(choice, json!(2)), set(time, json!(1))];
+            let fx = loop {
+                let s = state.read().await;
+                assert!(!s.values.contains_key("/fx/1/par/16"));
+                if s.values.contains_key(choice) && s.values.contains_key(time) {
+                    break fx::snapshot(&edits, &[], &s.values)?;
+                }
+                drop(s);
+                tokio::task::yield_now().await;
+            };
+            driver.apply_checked(edits, None, fx).await?;
+            assert_eq!(state.read().await.values[choice], json!(2));
+            assert_eq!(state.read().await.values[time], json!(1.0));
             let changes = vec![set("/lr/mix/on", json!(0)), set("/lr/mix/on", json!(1))];
             let stopped = driver
-                .apply_checked(changes, Some(permit))
+                .apply_checked(changes, Some(permit), Values::new())
                 .await
                 .unwrap_err();
             assert_eq!(stopped.downcast::<Stopped>()?.applied, 1);
@@ -1208,7 +1305,8 @@ mod tests {
             set("/lr/mix/on", json!(1)),
         ];
         let (writes, result) = time::timeout(Duration::from_secs(3), async {
-            tokio::join!(fake, session.apply(&changes, None))
+            let fx = Values::new();
+            tokio::join!(fake, session.apply(&changes, None, &fx))
         })
         .await?;
         let writes = writes?;

@@ -20,6 +20,19 @@ A profile is private JSON. It describes the physical return sockets that can fee
 
 Load it with `xr-mix serve --profile /path/to/profile.json` or `XR_PROFILE`. Include all four combinations for each stereo device. Match the physical cables and patch AUX n to bus n. A profile with external returns locks input source changes, aux patching and stereo link edits through the console. The service checks for direct feedback and cycles through other configured returns and internal FX sends, even when a bus is muted. It cannot detect an unlisted cable or control changes made outside the service.
 
+## Check input levels
+
+Open **Routing → Studio**. Verify that the profile lists the expected guarded AUX outputs. Confirm that the actual return cables and input patches match the profile. A profile describes the wiring you expect. XR Mix cannot sense a cable.
+
+1. Choose **Start 15 s soundcheck** and keep Studio open. Play the loudest section on one source. For a stereo pair, send comparable material to both sides. The check works with the browser locked and does not change gain, mutes or routing.
+2. Review the held peaks. The shaded band marks −18 to −12 dBFS. The guide flags readings at or below −90 dBFS as no signal, below −36 as weak, at or above −3 as near clipping, and at or above −0.1 as CLIP. Unused inputs also show no signal.
+3. Check any linked pair with a missing side or a peak difference of at least 6 dB. The two peaks can occur at different times, and wide stereo material can differ intentionally. Recheck with the same signal on both sides before changing the patch.
+4. Select an input to open **Channel → Config** for manual adjustments. Run the check again after any changes. **Reset** clears the hold and resumes live peak tracking. An interrupted measurement needs a fresh run.
+
+![Simulator input peaks and stereo warnings during a soundcheck](soundcheck.png)
+
+Meter samples can miss brief transients. These readings cannot establish analog calibration or tell you what the audio sounds like.
+
 ## Applying a patch
 
 Use the separate `setup` command for a one-time installation. The same file can contain profile fields and these extra fields.

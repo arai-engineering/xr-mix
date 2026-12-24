@@ -1,6 +1,6 @@
 //! Single allowlist for synchronization, input validation and wire types.
 //! X AIR uses zero-padded input/send IDs but unpadded bus, FX and DCA IDs.
-use crate::Change;
+use crate::{Change, Values, fx};
 use anyhow::{Result, bail, ensure};
 use rosc::OscType;
 use serde_json::{Value, json};
@@ -24,6 +24,7 @@ enum Kind {
     Text,
     Counter,
     Fx,
+    FxType,
 }
 use Access::*;
 use Kind::*;
@@ -171,8 +172,8 @@ static PARAMS: LazyLock<BTreeMap<String, Spec>> = LazyLock::new(|| {
         }
         p.add(format!("/config/mute/{i}"), SWITCH, Mix);
         p.add(format!("/fx/{i}/insert"), SWITCH, Guarded);
-        p.add(format!("/fx/{i}/type"), Enum(60), Guarded);
-        for k in 1..=32 {
+        p.add(format!("/fx/{i}/type"), FxType, Guarded);
+        for k in 1..=64 {
             p.add(format!("/fx/{i}/par/{k:02}"), Fx, Live);
         }
         p.add(format!("/routing/aux/{i:02}/src"), Enum(37), Guarded);
@@ -229,15 +230,23 @@ pub fn scene_safe(path: &str) -> bool {
     PARAMS.get(path).is_some_and(|p| p.access == Mix)
 }
 
-pub fn validate(change: &Change) -> Result<()> {
-    encode(change).map(drop)
+pub fn validate(change: &Change, values: &Values) -> Result<()> {
+    encode(change, values).map(drop)
 }
 
-pub(crate) fn encode(change: &Change) -> Result<OscType> {
+pub(crate) fn encode(change: &Change, values: &Values) -> Result<OscType> {
     let Change { path, value } = change;
     ensure!(writable(path), "unknown or read-only parameter {path}");
-    match PARAMS[path].kind {
-        Unit | Fx => {
+    let kind = match PARAMS[path].kind {
+        FxType => Enum(60),
+        Fx => match fx::options(path, values)? {
+            0 => Unit,
+            count => Enum(i32::from(count) - 1),
+        },
+        kind => kind,
+    };
+    match kind {
+        Unit => {
             if let Some(v) = value.as_f64().filter(|v| (0.0..=1.0).contains(v)) {
                 return Ok(OscType::Float(v as f32));
             }
@@ -275,10 +284,13 @@ pub(crate) fn encode(change: &Change) -> Result<OscType> {
 // must never forward the console's unrelated Wi-Fi or network preferences.
 pub(crate) fn decode(path: &str, raw: &OscType) -> Option<Value> {
     match (PARAMS.get(path)?.kind, raw) {
-        (Unit | Fx, OscType::Float(v)) if (0.0..=1.0).contains(v) => Some(json!(v)),
+        (Unit, OscType::Float(v)) if (0.0..=1.0).contains(v) => Some(json!(v)),
+        // Preserve the console's actual types for backups. Only writes are
+        // gated by the active algorithm and its parameter bounds.
+        (Fx | FxType, OscType::Float(v)) if v.is_finite() => Some(json!(v)),
         (Enum(max), OscType::Int(i)) if (0..=max).contains(i) => Some(json!(i)),
-        (Counter | Fx, OscType::Int(i)) => Some(json!(i)),
-        (Label | SnapshotLabel | Text, OscType::String(s)) => Some(json!(s)),
+        (Counter | Fx | FxType, OscType::Int(i)) => Some(json!(i)),
+        (Label | SnapshotLabel | Text | Fx | FxType, OscType::String(s)) => Some(json!(s)),
         _ => None,
     }
 }
@@ -286,13 +298,14 @@ pub(crate) fn decode(path: &str, raw: &OscType) -> Option<Value> {
 pub(crate) fn defaults() -> BTreeMap<String, Value> {
     PARAMS
         .iter()
-        .map(|(key, spec)| {
+        .filter_map(|(key, spec)| {
             let value = match spec.kind {
-                Unit | Fx => json!(0.5),
+                Fx => return None, // Shaped by the active algorithm in the simulator.
+                Unit => json!(0.5),
                 Text | Label | SnapshotLabel => json!(""),
-                Enum(_) | Counter => json!(0),
+                Enum(_) | Counter | FxType => json!(0),
             };
-            (key.clone(), value)
+            Some((key.clone(), value))
         })
         .collect()
 }
@@ -306,6 +319,14 @@ mod tests {
             path: path.into(),
             value,
         }
+    }
+
+    fn encode(c: &Change) -> Result<OscType> {
+        super::encode(c, &Values::new())
+    }
+
+    fn validate(c: &Change) -> Result<()> {
+        super::validate(c, &Values::new())
     }
 
     #[test]

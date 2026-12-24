@@ -1,29 +1,25 @@
 <script lang="ts">
-  import {Play, Square, Circle, Pause, Usb, FastForward, Rewind} from '@lucide/svelte'
-  import { ui, mixer, name, number, defined, select, seq, pad, writable, set, signed, db, clamp } from './mixer.svelte'
+  import {Play, Square, Circle, Pause, Usb, FastForward, Rewind, ChevronDown} from '@lucide/svelte'
+  import { ui, mixer, name, number, defined, select, seq, pad, writable, set, signed, db, clamp, levels } from './mixer.svelte'
   import Param from './Param.svelte'
   import Control from './Control.svelte'
+  import FxPanel from './FxPanel.svelte'
+  import { effects } from './effects'
+  import { finishes } from './fxDisplay'
 
-  const fx = [
-    'Hall','Ambience','Rich Plate','Room','Chamber','Plate','Vintage Reverb','Vintage Room',
-    'Gated Reverb','Reverse Reverb','Stereo Delay','3-Tap Delay','4-Tap Delay','Chorus','Flanger','Phaser',
-    'Dimensional Chorus','Mood Filter','Rotary','Panner','Sub Octaver','Delay + Reverb','Chorus + Reverb',
-    'Flanger + Reverb','Delay + Chorus','Delay + Flanger','Modulation Delay','Dual GEQ','Stereo GEQ','Dual True EQ',
-    'Stereo True EQ','Dual De-Esser','Stereo De-Esser','Stereo EQP','Dual EQP','Stereo PQ5','Dual PQ5','Wave Designer',
-    'Precision Limiter','Stereo Combinator','Dual Combinator','Stereo Fair Compressor','Fair Compressor M/S',
-    'Dual Fair Compressor','Stereo Leisure Compressor','Dual Leisure Compressor','Stereo Ultimo Compressor',
-    'Dual Ultimo Compressor','Dual Enhancer','Stereo Enhancer','Dual Exciter','Stereo Exciter','Stereo Imager',
-    'Edison','Sound Maxer','Dual Guitar Amp','Stereo Guitar Amp','Dual Tube Stage','Stereo Tube Stage',
-    'Dual Pitch','Stereo Pitch'
-  ]
-  const params:Record<number,string[]>={
-    2:['Pre-delay','Decay','Size','Damping','Diffusion','Level','Low cut','High cut','Bass mult.','Spread','Attack','Spin','Echo L','Echo R','Feedback L','Feedback R'],
-    10:['Mix','Time','','','','Offset','Low cut','High cut','FB low cut','Feedback L','Feedback R','FB high cut'],
-    38:['Input','Output','Squeeze','Knee','Attack','Release'],
-    43:['','Input A','Threshold A','Time A','Bias A','Gain A','Balance A','','Input B','Threshold B','Time B','Bias B','Gain B','Balance B']
+  let slot = $state(1)
+  const algorithm = (n:number) => number('/fx/'+n+'/type',-1)
+  const type = $derived(algorithm(slot))
+  const inserted = (n:number) => number('/fx/'+n+'/insert')===1
+  const meters = $derived(levels('/rtn/'+slot))
+  function choose(n:number, select:HTMLSelectElement) {
+    const next = Number(select.value)
+    select.value = String(algorithm(n))
+    slot = n
+    if (next!==algorithm(n)) set('/fx/'+n+'/type',next,'Replace FX '+n+' with '+effects[next].name+'? This resets the effect.')
   }
   const tape='/-stat/tape/'
-  const state=tape+'state'
+  const tapeState=tape+'state'
   const modes=['Stopped','Playback paused','Playing','Record paused','Recording','Fast forward','Rewind']
   const actions=[
     {label:'Rewind',icon:Rewind,n:6},{label:'Stop',icon:Square,n:0},
@@ -31,7 +27,7 @@
     {label:'Fast forward',icon:FastForward,n:5},{label:'Record',icon:Circle,n:4}
   ]
   const mounted=$derived(Boolean(number('/-stat/usbmounted')))
-  const current=$derived(number(state,-1))
+  const current=$derived(number(tapeState,-1))
   const time=(seconds:number)=>[Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(pad).join(':')
 </script>
 
@@ -52,8 +48,8 @@
       {#each actions as action}
         {const n = $derived(action.n===1 && current===4?3:action.n)}
         <button class={[{ danger: n===4, enabled: current===n && n!==4 }]}
-          disabled={!writable() || !defined(state) || (!mounted && n!==0)}
-          onclick={()=>set(state,n,action.label+' on the mixer USB drive?')}>
+          disabled={!writable() || !defined(tapeState) || (!mounted && n!==0)}
+          onclick={()=>set(tapeState,n,action.label+' on the mixer USB drive?')}>
           <action.icon size={16}/>{action.label}
         </button>
       {/each}
@@ -67,44 +63,75 @@
     <p>Audio is recorded on the mixer’s flash drive. The network carries control and meter data.</p>
   </section>
 {:else}
-  <div class="row"><h1>Effects rack</h1><small>4 stereo engines · normalized parameters</small></div>
-  {#each seq(4) as n}
-    {const prefix = $derived('/fx/'+n)}
-    {const type = $derived(number(prefix+'/type',-1))}
-    <section class="card unit">
-      <div class="row">
-        <div class="line">
-          <h3>FX {n}</h3>
-          <Param label="Algorithm" path={prefix+'/type'} options={fx} warning="Changing the algorithm resets this effect. Continue?"/>
-          <Param label="Insert" path={prefix+'/insert'} warning="Change this effect’s routing mode?"/>
-        </div>
-        <div class="line">
-          {#each ['/fxsend/'+n,'/rtn/'+n] as id,i}
-            <Control label={name(id)+' level'} caption={i?'Return':'Send'} path={id+'/mix/fader'} format={v=>signed(db(v))+' dB'}/>
-            <Param label={i?'Return on':'Send on'} path={id+'/mix/on'}/>
-          {/each}
-          <button onclick={()=>select('/rtn/'+n)}>Return EQ</button>
+  <div class="row"><h1>Effects rack</h1><small>4 slots · {effects.length} algorithms</small></div>
+  <div class="slots">
+    {#each seq(4) as n}
+      {const fx = $derived(effects[algorithm(n)])}
+      <div class={['slot',{selected:n===slot}]} style:--accent={fx?finishes[fx.family].color:'#a1acb9'}>
+        <button aria-pressed={n===slot} aria-label={'Edit FX '+n+' '+(fx?.name??'')} onclick={()=>slot=n}>
+          <span><i></i>FX {pad(n)} · {inserted(n)?'Insert':'Send'}</span>
+          <b>{fx?.name??'Waiting for mixer'}</b>
+        </button>
+        <div class="pick">
+          <ChevronDown size={16}/>
+          <select aria-label="Algorithm" title={'Change FX '+n+' algorithm'} value={algorithm(n)}
+            disabled={!fx || !writable()} onchange={e=>choose(n,e.currentTarget)}>
+            {#each effects as item,i}<option value={i}>{item.name}</option>{/each}
+          </select>
         </div>
       </div>
-      {#if params[type]}
-        <div class="controls">
-          {#each params[type] as caption,i}
-            {const path = $derived(prefix+'/par/'+pad(i+1))}
-            {#if caption && defined(path)}
-              <Control label={'FX '+n+' '+caption} {caption} {path} tint="#f8b969"/>
-            {/if}
-          {/each}
-        </div>
-      {:else}
-        <small>Detailed controls are available for Rich Plate, Stereo Delay, Precision Limiter and Dual Fair Compressor.</small>
-      {/if}
-    </section>
-  {/each}
+    {/each}
+  </div>
+  {#if effects[type]}
+    {#key slot+'-'+type}
+      <FxPanel {slot} {type}/>
+    {/key}
+  {:else}
+    <p>Waiting for the mixer to report its algorithm.</p>
+  {/if}
+  <section class="card route" aria-label="Effect routing">
+    <div class="line"><h3>FX {pad(slot)}</h3>
+      <Param label="Insert" path={'/fx/'+slot+'/insert'} warning="Change this effect’s routing mode?"/>
+    </div>
+    {#each ['/fxsend/'+slot,'/rtn/'+slot] as id,i}
+      <div class="line">
+        <Control label={name(id)+(i?' return':' send')+' level'} caption={i?'Return':'Send'} path={id+'/mix/fader'} format={v=>signed(db(v))+' dB'}/>
+        <Param label={i?'Return on':'Send on'} path={id+'/mix/on'}/>
+      </div>
+    {/each}
+    <div class="return">
+      <small>Return · dBFS</small>
+      {#each ['L','R'] as side,i}
+        <div><code>{side}</code><div class="gauge"><i style:width={clamp(1+(meters[i]??-90)/60)*100+'%'}></i></div><code>{meters[i]==null?'—':signed(meters[i])}</code></div>
+      {/each}
+    </div>
+    <button onclick={()=>select('/rtn/'+slot)}>Return EQ</button>
+  </section>
 {/if}
 <style>
-  .unit{box-shadow:inset 4px 0 #42474c,inset -4px 0 #42474c,0 3px 4px #0005;padding-inline:24px}
-  .unit h3{font:500 15px var(--mono);color:#ffc775;letter-spacing:0}
-  .controls{border-top:1px solid #3a4046;padding-top:15px}
+  .slots{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+  .slot{display:flex;align-items:stretch;border-radius:7px;background:#1a1e23;border:1px solid #34393e}
+  .selected{background:color-mix(in srgb,var(--accent) 10%,#171a1f);border-color:color-mix(in srgb,var(--accent) 72%,#15191c)}
+  .slot button{display:grid;grid-template-columns:1fr;justify-items:start;text-align:left;background:none;border:0;gap:6px;flex:1;padding:12px}
+  .slot button:hover,.pick:hover{background:#ffffff08}
+  .slot span{font:500 11px var(--mono);letter-spacing:.7px;text-transform:uppercase;display:flex;align-items:center;gap:7px;color:var(--accent)}
+  .slot i{width:7px;height:7px;border-radius:50%;border:1px solid currentColor}
+  .selected i{background:currentColor;box-shadow:0 0 7px currentColor}
+  .slot b{font-size:14px;letter-spacing:-.25px;font-weight:600;white-space:normal;overflow-wrap:anywhere}
+  .pick{display:grid;place-items:center;position:relative;overflow:hidden;width:38px;border-left:1px solid #ffffff12;color:#b8c2c9}
+  .pick:focus-within{outline:2px solid var(--cyan)}
+  .pick select{position:absolute;inset:0;opacity:0;width:100%;height:100%;cursor:pointer;padding:0}
+  .pick:has(:disabled){opacity:.42}
+  .route{flex-direction:row;align-items:center;flex-wrap:wrap;justify-content:space-around;gap:12px 18px;padding:12px}
+  .route .line{justify-content:center}
+  .return{min-width:132px;display:grid;gap:4px}
+  .return>div{display:flex;gap:6px;align-items:center}
+  .return code:last-child{min-width:38px;font-size:10px;text-align:right}
+  @media(max-width:940px){.slots{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media(max-width:580px){
+    .slot button{padding:9px 7px}.slot b{font-size:12px}.slot span{font-size:10px;gap:4px}
+    .route{gap:12px;justify-content:space-between}.route .line{gap:5px}.route .line:first-child{width:100%;justify-content:space-between}
+  }
   .display{background:#0d1416;border:1px solid #3c464b;display:grid;place-items:center;gap:14px;padding:32px 10px;border-radius:6px;overflow-wrap:anywhere}
   strong{font:500 clamp(30px,6vw,80px) var(--mono);color:var(--cyan);text-shadow:0 0 15px #41eac73d}
   .red{color:#ff776c}
