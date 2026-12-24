@@ -4,17 +4,49 @@ A local web console and MCP server for Behringer X AIR XR16 and XR16W mixers. On
 
 ![Demo console with eight channel strips and the master bus](docs/console.png)
 
-## Try the simulator
+## Download and try XR Mix
 
-Install Rust 1.94 or later, Bun 1.3 and a native build toolchain including CMake. From the repository root run
+Each build contains one executable with the browser console, fonts, terminal dashboard and MCP service built in. You only need the executable and a browser to try the simulator.
+
+- **Apple Silicon Mac** · `xr-mix-macos-arm64.tar.gz`
+- **Linux x86-64** · `xr-mix-linux-x86_64.tar.gz` (built on Ubuntu 24.04)
+- **Windows x64** · `xr-mix-windows-x86_64.zip`
+
+For a preview, sign in to GitHub and open the [CI run](https://github.com/arai-engineering/xr-mix/actions/workflows/ci.yml) for the pull request. Under **Artifacts**, download the matching platform ZIP and unzip it. For tagged builds, get the archive and its `.sha256` file from [Releases](https://github.com/arai-engineering/xr-mix/releases). The Mac build has no Developer ID signature or notarization.
+
+On macOS or Linux, open the directory containing both files. Verify the archive, extract it and start the simulator. Use `linux-x86_64` in place of `macos-arm64` for Linux.
 
 ```sh
-(cd web && bun install --frozen-lockfile && bun run build)
-cargo build --locked --release
-./target/release/xr-mix serve --demo
+archive=xr-mix-macos-arm64.tar.gz
+shasum -a 256 -c "$archive.sha256"
+tar -xzf "$archive" xr-mix
+./xr-mix serve --demo --open
 ```
 
-Open [the console](http://127.0.0.1:8787/). The simulation runs entirely in memory. It generates meter readings, accepts control changes and supports multiple browsers. No packets go to a mixer. Rebuild the frontend before compiling Rust after UI changes.
+On Windows, use PowerShell in the folder containing the inner ZIP and its checksum. Extract the outer Actions ZIP first if you downloaded a PR build.
+
+```powershell
+$archive = 'xr-mix-windows-x86_64.zip'
+$expected = (Get-Content "$archive.sha256" -Raw).Split(' ')[0]
+if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
+Expand-Archive $archive -DestinationPath .\xr-mix
+.\xr-mix\xr-mix.exe serve --demo --open
+```
+
+For a live mixer, run `.\xr-mix\xr-mix.exe serve --open` from Windows Terminal. The default private directory is `$HOME\.xr-mix`. Pass `--profile` for an existing studio setup. The Windows build has no Authenticode signature.
+
+Open [the console](http://127.0.0.1:8787/) if the browser doesn't open automatically. The simulation runs in memory, generates meters, accepts control changes and supports multiple browsers. No packets go to a mixer. Press **Q** in the terminal to stop.
+
+### Build from source
+
+Install Rust 1.94 or later, Bun 1.3 and a native build toolchain including CMake. On Windows use the MSVC Rust toolchain, Visual Studio C++ Build Tools. From the repository root run
+
+```sh
+bun scripts/build.ts
+./target/release/xr-mix serve --demo --open
+```
+
+The script compiles the web assets before Rust, then starts a copy of the binary in a temporary directory. It verifies the demo API and compares each embedded file with the frontend build. Run the script again after UI changes. You can move `target/release/xr-mix` without `web/dist`, Bun or Rust.
 
 ## Start XR Mix
 
@@ -29,6 +61,15 @@ export XR_MIX_HOME="$PWD/.local"
 ```
 
 Outside the launcher the default private directory is `~/.xr-mix`. Use the same `--home` or `XR_MIX_HOME` across commands for one mixer. Keep this directory private. It holds browser sessions, agent credentials, the last synchronized mixer IP, scenes and activity. Use separate directories for different rigs.
+
+**Moving the executable for an existing rig** · The binary does not contain your scenes, credentials or profile. To keep the Mac launcher's setup, point it at the same private directory and pass the profile explicitly. Replace the example path with the absolute path to your existing `.local` directory.
+
+```sh
+export XR_MIX_HOME="/path/to/xr-mix/.local"
+./xr-mix serve --profile "$XR_MIX_HOME/profile.json" --open
+```
+
+In **Routing → Studio**, confirm the expected AUX return guards before using external sends. A bare `serve` uses `~/.xr-mix` by default and loads a profile only when `--profile` or `XR_PROFILE` is set.
 
 ### Find a mixer
 
@@ -50,6 +91,8 @@ export XR_MIXER=192.0.2.10
 ### Terminal dashboard and browser pairing
 
 The terminal is the local MCP supervisor. It shows the mixer connection, pairing code, console and MCP addresses, pending edits, agent permissions and recent tool calls. The web console handles metering and audio controls. Use an 80×24 terminal or larger for review.
+
+![Terminal dashboard in demo mode with MCP writes disarmed and the demo token hidden](docs/terminal.png)
 
 **X disarms all agents immediately**, even during confirmation or an active batch. It clears pending edits and stops subsequent agent changes. Sent changes stay in place. Disarm leaves read access and browser controls available and does not mute the mixer.
 
@@ -78,8 +121,8 @@ The server checks the model, subscribes to changes, reads current settings and r
 - **Mixer** has input banks, DCA and mute groups, buses, FX sends and returns, USB playback and custom layers. Click a fader reading for numeric dB entry. Drag vertically, use arrow keys or hold Shift for fine adjustment. Tapping the track does not jump to a new level.
 - **Channel** has gain, low cut, polarity, stereo links, sends, gate and dynamics, draggable EQ nodes and inserts. Confirm guarded edits. Check connected equipment before enabling phantom power.
 - **Analyzer** shows the mixer's shared 100-band RTA and a rolling waterfall. Selecting a source affects other controllers. EQ response plots are estimates.
-- **Routing → Studio** builds a stereo send from multiple instruments or returns and displays peak history for gain staging. The bus mute and master level remain unchanged. Review [external return protection](docs/studio.md) before connecting a sampler or external effects.
-- **Effects** selects algorithms and edits sends, returns and inserts. Rich Plate, Stereo Delay, Dual Fair Compressor and Precision Limiter have dedicated continuous controls. Unsupported parameter types remain unavailable.
+- **Routing → Studio** builds a stereo send from multiple instruments or returns and offers a [15-second input soundcheck](docs/studio.md#check-input-levels) for weak signals, clipping and uneven stereo pairs. The bus mute and master level remain unchanged. Review [external return protection](docs/studio.md) before connecting a sampler or external effects.
+- **[Effects](docs/effects.md)** covers all 61 algorithms in the selector. Choose a slot to edit its controls, sends, returns and insert routing. Select a numeric readout for precise entry. Controls depend on the mixer’s reported parameters and firmware.
 - **Scenes** stores mixes on the host. Compare changes, select individual parameters, recall, and import or export JSON. Existing hardware snapshots expose names and recall scopes. Renaming is immediate. Use the manufacturer's editor to save, load or delete hardware slots.
 - **USB** controls the mixer's stereo recorder and player when storage is present. Wi-Fi carries levels and settings. It cannot deliver audio samples for DAW recording.
 - **Agents** manages authorization, pending approvals and recent activity. Locking a browser disables its controls only.
@@ -115,8 +158,12 @@ cargo test --locked
 (cd web && bun x playwright install chromium webkit && bun run test)
 ```
 
+After changing the FX catalog, run `bun scripts/fx-types.ts` from the repository root and include the updated `src/fx-types.json`. The web check verifies that Rust and the console agree on every parameter type and choice count. The table also supports Rust-only builds.
+
+Pull requests, pushes to main and manual CI runs produce downloadable archives. Pushing a `v*` tag on a commit from main publishes all three archives and their SHA-256 files to GitHub Releases after CI passes.
+
 The tests use simulated mixers and loopback sockets. No hardware is required. The console uses Canvas, SVG and native controls with local fonts. Assets are embedded at compile time. Building without `web/dist` supports MCP-only mode.
 
-XR Mix is independent of the mixer manufacturer. See the [X AIR protocol](https://cdn-media.empowertribe.com/fa303061bf2f48a7b07eba14e1c82271/X%20AIR%20Remote%20Control%20Protocol.pdf), [XR16 specifications](https://www.behringer.com/en/products/0605-AAC) and [X AIR FX reference](https://github.com/pmaillot/X32-Behringer/blob/master/XAir_fxparse1.c). Tested on an XR16W running firmware 1.22. Hardware and firmware variants can differ.
+XR Mix is independent of the mixer manufacturer. See the [X AIR protocol](https://cdn-media.empowertribe.com/fa303061bf2f48a7b07eba14e1c82271/X%20AIR%20Remote%20Control%20Protocol.pdf), [XR16 specifications](https://www.behringer.com/en/products/0605-AAC) and [X AIR FX reference](https://github.com/pmaillot/X32-Behringer/blob/master/XAir_fxparse1.c). The original console was tested on an XR16W running firmware 1.22. The expanded FX panels and soundcheck have simulator and loopback coverage. Their hardware behavior, physical phone use and USB recording with media still need verification.
 
 [MIT license](LICENSE) · [Bundled frontend notices](web/public/licenses)

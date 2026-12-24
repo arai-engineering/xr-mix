@@ -1,6 +1,6 @@
 //! One-shot installation is deliberately separate from normal service startup.
 //! A patch can never enable outputs, external sends or phantom power.
-use crate::{App, Change, Profile, Values, params};
+use crate::{App, Change, Profile, Values, fx, params};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
@@ -101,7 +101,7 @@ fn equivalent(c: &Change, values: &Values) -> bool {
     false
 }
 
-fn plan(patch: &Patch, values: &Values) -> Result<Vec<Change>> {
+fn plan(patch: &Patch, values: &Values) -> Result<(Vec<Change>, Values)> {
     let guards = guards();
     let cuts = cut_sends();
     for c in guards
@@ -110,7 +110,7 @@ fn plan(patch: &Patch, values: &Values) -> Result<Vec<Change>> {
         .chain(&patch.changes)
         .chain(&patch.verify)
     {
-        params::validate(c)?;
+        params::validate(c, values)?;
         ensure!(
             values.contains_key(&c.path),
             "Missing mixer parameter {}",
@@ -134,7 +134,7 @@ fn plan(patch: &Patch, values: &Values) -> Result<Vec<Change>> {
     let mut result = guards;
     result.extend(cuts.iter().filter(|c| !equivalent(c, values)).cloned());
     result.extend(patch.changes.clone());
-    Ok(result)
+    Ok((result, fx::snapshot(&patch.changes, &patch.verify, values)?))
 }
 
 pub async fn install(
@@ -154,7 +154,7 @@ pub async fn install(
         s.values.get("/-stat/tape/state") == Some(&json!(0)),
         "Stop USB transport before setup"
     );
-    let changes = plan(&patch, &s.values)?;
+    let (changes, fx) = plan(&patch, &s.values)?;
     println!(
         "{} verified addresses, {} ordered writes, {} return constraints",
         s.values.len(),
@@ -175,7 +175,7 @@ pub async fn install(
     println!("Main, monitors and all buses muted.");
     for chunk in changes[count..].chunks(32) {
         app.driver
-            .apply(chunk.to_vec())
+            .apply_checked(chunk.to_vec(), None, fx.clone())
             .await
             .context("Partial setup. Inspect the mixer. Do not unmute.")?;
     }
@@ -202,7 +202,10 @@ pub async fn install(
     let mut differences = 0;
     for (path, value) in expected {
         let c = Change { path, value };
-        if !equivalent(&c, &s.values) {
+        if !equivalent(&c, &s.values)
+            || params::validate(&c, &s.values).is_err()
+            || fx::check_algorithm(&c.path, &fx, &s.values).is_err()
+        {
             eprintln!(
                 "{} expected {} received {:?}",
                 c.path,
@@ -224,6 +227,34 @@ pub async fn install(
 mod tests {
     use super::*;
     #[test]
+    fn fx_setup_checks_bounds_and_rejects_switches_before_chunking() {
+        let mut values = params::defaults();
+        fx::reset_demo(&mut values, "/fx/1", 10);
+        let mut patch = Patch {
+            model: "XR16W".into(),
+            firmware: "test".into(),
+            profile: Profile::default(),
+            changes: vec![Change {
+                path: "/fx/1/par/03".into(),
+                value: json!(2),
+            }],
+            verify: vec![],
+        };
+        let (_, fx) = plan(&patch, &values).unwrap();
+        assert_eq!(fx["/fx/1/type"], 10);
+        patch.changes[0].value = json!(3);
+        assert!(plan(&patch, &values).is_err());
+        patch.changes[0].value = json!(1);
+        patch.changes.push(Change {
+            path: "/fx/1/type".into(),
+            value: json!(2),
+        });
+        assert!(plan(&patch, &values).is_err());
+        patch.verify.push(patch.changes.remove(0));
+        assert!(plan(&patch, &values).is_err());
+    }
+
+    #[test]
     fn installation_silences_returns_and_rejects_output_and_power_changes() {
         let mut values = params::defaults();
         values.insert("/ch/01/mix/02/level".into(), json!(0.65));
@@ -234,7 +265,7 @@ mod tests {
             changes: vec![],
             verify: vec![],
         };
-        let planned = plan(&patch, &values).unwrap();
+        let (planned, _) = plan(&patch, &values).unwrap();
         assert_eq!(planned.first().unwrap().path, "/lr/mix/on");
         assert!(
             planned

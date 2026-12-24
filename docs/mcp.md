@@ -44,7 +44,7 @@ Both `serve` and `serve --mcp-only` open the supervisor in an interactive termin
 | Follow a strip | `get_channel` and `trace_signal` accept `{"channel":1}` or a strip such as `{"channel":"/bus/1"}`. |
 | Mix | `set_fader` takes `{"channel":1,"db":-18}`. `set_pan` uses `pan` from −100 to +100. `set_mute` uses a boolean `muted` across mixes. |
 | Send | `set_send` takes `{"channel":2,"send":1,"db":-90}`. Sends 1–6 are buses and 7–10 feed FX 1–4. A level of −90 switches a level-controlled send off. Subgroups use a separate assignment. |
-| Process | `set_eq` takes a band and optional frequency in Hz, gain in dB, Q, shape or EQ enable. `set_dynamics` accepts a gate or compressor and settings in dB and ms. `configure_fx` accepts a slot and an algorithm or a one-based parameter and normalized value. |
+| Process | `set_eq` takes a band and optional frequency in Hz, gain in dB, Q, shape or EQ enable. `set_dynamics` accepts a gate or compressor and settings in dB and ms. `configure_fx` accepts a slot and an algorithm or a one-based parameter (1–64) and a value. Use 0–1 for continuous controls and a zero-based integer for choices. Read the slot after switching algorithms before submitting parameter edits. See the [FX catalog](../web/src/effects.ts). |
 | Batch edits | `validate_changes` and `apply_changes` share a schema, e.g. `{"changes":[{"path":"/ch/01/mix/pan","value":0.5}]}`. Use raw values as reported by `get_channel`. Validation checks a point in time. A batch can partially complete if communication fails. Re-read state before retrying. |
 | Local scenes | `save_scene` and `recall_scene` take `{"name":"Rehearsal"}`. These work with local mix settings and leave hardware snapshot slots alone. |
 

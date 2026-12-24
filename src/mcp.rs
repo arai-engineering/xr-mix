@@ -230,8 +230,8 @@ struct Effect {
     insert: Option<bool>,
     /// One-based parameter index for the current algorithm.
     parameter: Option<u8>,
-    /// Normalized float from 0 to 1 for the selected parameter.
-    value: Option<f64>,
+    /// A normalized level (0–1) or a zero-based integer choice for a discrete parameter.
+    value: Option<serde_json::Number>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -867,6 +867,7 @@ mod tests {
                 json!({"channel":1,"processor":"gate","threshold_db":-40}),
             ),
             ("configure_fx", json!({"slot":1,"parameter":1,"value":0.2})),
+            ("configure_fx", json!({"slot":2,"parameter":3,"value":2})),
         ] {
             let result = call(&api, name, args).await;
             assert!(

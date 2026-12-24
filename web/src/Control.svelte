@@ -2,9 +2,10 @@
   import { clamp, db, defined, number, position, set, signed, ui, writable } from './mixer.svelte'
 
   let { path, label, kind = 'knob', caption = '', format = (n: number) => Math.round(n*100)+'%',
-    neutral, warning, tint = 'var(--cyan)' } : {
-    path:string, label:string, kind?:'knob'|'fader'|'pan', caption?:string, format?:(n:number)=>string,
-    neutral?:number, warning?:string, tint?:string
+    neutral, warning, tint = 'var(--cyan)', unavailable = false, onedit, write, steps } : {
+    path:string, label:string, kind?:'knob'|'fader'|'pan'|'band', caption?:string, format?:(n:number)=>string,
+    neutral?:number, warning?:string, tint?:string, unavailable?:boolean, steps?:number,
+    onedit?:()=>void, write?:(v:number)=>Promise<unknown>|undefined
   } = $props()
   let editor = $state<HTMLDialogElement>()
   let target = $state<number | undefined>()
@@ -24,12 +25,14 @@
   let active: { path:string, y:number, start:number, pointer:number } | undefined
   let last = 0
   let pending: Promise<unknown> | undefined
-  let disabled = $derived(!writable() || !defined(path))
+  const quantize = (v:number) => steps ? Math.round(v*(steps-1))/(steps-1) : v
+  const send = (v:number) => write ? write(quantize(v)) : set(path,v,warning)
+  let disabled = $derived(unavailable || !writable() || !defined(path))
   $effect(() => {
     if (disabled || (active && path !== active.path)) cancel()
   })
   let value = $derived(preview ?? number(path,neutral ?? 0))
-  let readout = $derived(!defined(path) ? '—' : kind === 'fader' ? signed(db(value)) : format(value))
+  let readout = $derived(unavailable || !defined(path) ? '—' : kind === 'fader' ? signed(db(value)) : format(value))
 
   // A relative drag keeps an accidental track tap from jumping to full level.
   function start(e: PointerEvent) {
@@ -42,12 +45,12 @@
   }
   function drag(e:PointerEvent) {
     if (!active || active.pointer !== e.pointerId || active.path !== path || disabled) return
-    const travel = kind === 'fader' ? track.clientHeight : 145
+    const travel = kind === 'fader' || kind === 'band' ? track.clientHeight : 145
     const delta = (active.y - e.clientY) / travel / (e.shiftKey || ui.fine ? 5 : 1)
-    preview = clamp(active.start + delta)
+    preview = quantize(clamp(active.start + delta))
     if (!warning && !pending && performance.now() - last >= 42) {
       last = performance.now()
-      pending = set(path,preview)?.finally(() => pending = undefined)
+      pending = send(preview)?.finally(() => pending = undefined)
     }
   }
   async function end(e:PointerEvent) {
@@ -57,20 +60,20 @@
     active = undefined
     if (target === undefined || original !== path || disabled) {preview=undefined; return}
     if (pending) await pending
-    if (original === path && !disabled) await set(path,target,warning)
+    if (original === path && !disabled) await send(target)
     if (!active) preview = undefined
   }
   function cancel() {active = undefined; preview = undefined}
   function keyboard(e:Event) {
-    if (!active && !disabled) set(path,(e.currentTarget as HTMLInputElement).valueAsNumber,warning)
+    if (!active && !disabled) send((e.currentTarget as HTMLInputElement).valueAsNumber)
   }
   const ticks = [10,5,0,-5,-10,-15,-20,-25,-30,-40,-50,-60,-90]
 </script>
 
-<div class={['control', { fader: kind === 'fader', pan: kind === 'pan', unavailable: !defined(path) }]} style:--tint={tint}>
+<div class={['control', { fader: kind === 'fader', pan: kind === 'pan', band: kind === 'band', unavailable: unavailable || !defined(path) }]} style:--tint={tint}>
   {#if caption}<span class="caption">{caption}</span>{/if}
   <div class="surface" bind:this={track}>
-    <input type="range" min="0" max="1" step={ui.fine ? 0.001 : 0.005}
+    <input type="range" min="0" max="1" step={steps ? 1/(steps-1) : ui.fine ? 0.001 : 0.005}
       aria-label={label} aria-valuetext={readout} value={value} {disabled}
       title={label + ' · ' + readout + (neutral !== undefined ? ' · Double-click to reset' : '')}
       onpointerdown={start} onpointermove={drag} onpointerup={end} onpointercancel={cancel}
@@ -83,6 +86,8 @@
       </div>
       <div class="slot"><div class="trail" style:height={value*100+'%'}></div></div>
       <div class="cap" style:bottom={value*100+'%'}><i></i></div>
+    {:else if kind === 'band'}
+      <div class="band-track"><i style:bottom={value*100+'%'}></i></div>
     {:else}
       <svg viewBox="0 0 64 64" aria-hidden="true">
         <path d="M12 52 A28.28 28.28 0 1 1 52 52" pathLength="100" stroke="#101214" stroke-width="5"/>
@@ -109,6 +114,8 @@
           <button type="submit" class="primary" disabled={disabled || editPath!==path}>Apply level</button></div>
       </form>
     </dialog>
+  {:else if onedit}
+    <button class="reading exact" aria-label={'Set '+label} {disabled} onclick={onedit}>{readout}</button>
   {:else}
     <span class="reading">{readout}</span>
   {/if}
@@ -127,6 +134,13 @@
   .dial i:after{content:'';position:absolute;inset:-5% 46% 65%;background:#e8f4fd;border-radius:3px;box-shadow:0 1px 1px black}
   .caption{font-size:11px;color:#b1bac6;font-weight:600}
   .reading{font:500 12px var(--mono);letter-spacing:-.3px;white-space:nowrap;color:#e8edf5}
+  .exact{min-height:26px;padding:2px 6px;border-radius:4px;background:#0d10149e;border-color:#ffffff12;color:var(--tint)}
+  .exact:hover:not(:disabled){border-color:var(--tint);background:#12161a}
+  .band .surface{width:100%;height:160px;margin-block:12px;background:linear-gradient(transparent 49%,var(--tint) 49% 51%,transparent 51%),repeating-linear-gradient(#ffffff30 0 1px,transparent 1px 10%)}
+  .band-track{position:absolute;inset:0 calc(50% - 3px);background:#090b0f;border-radius:2px}
+  .band-track i{position:absolute;left:50%;transform:translate(-50%,50%);width:22px;height:24px;border-radius:4px;box-shadow:0 3px 4px #000b;border:1px solid #111;background:linear-gradient(#686e73,#292d33 43%,var(--tint) 44% 56%,#1d2126 57%,#51565a)}
+  .band .reading{font-size:10px;padding:2px}
+  .band .caption{font-size:10px}
   .pan{--knob-size:clamp(34px,5.6dvh,53px);gap:0}
   .pan .reading{font-size:10px;color:#afbac4;line-height:10px;margin-top:-3px}
   .fader{height:100%;width:100%;min-height:0;gap:0;--half:clamp(17px,3.05dvh,32px)}

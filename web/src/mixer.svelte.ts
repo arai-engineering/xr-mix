@@ -9,6 +9,7 @@ interface MixerState {
   mixer_ip: string | null
   firmware: string
   values: Values
+  fxIntegers: string[] | null
   meters: Record<string, number[]>
   scenes: string[]
   agents: string[]
@@ -20,7 +21,7 @@ interface MixerState {
 
 const blank = (): MixerState => ({
   demo: false, connected: false, armed: false, model: '', mixer_ip: null, firmware: '',
-  values: {}, meters: {}, scenes: [], agents: [], viewers: [], activity: [], pending: []
+  values: {}, fxIntegers: null, meters: {}, scenes: [], agents: [], viewers: [], activity: [], pending: []
 })
 
 export const mixer = $state(blank())

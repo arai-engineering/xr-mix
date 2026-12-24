@@ -132,11 +132,25 @@ async fn socket(mut socket: WebSocket, app: App, session_key: Option<String>) {
             }
             frame["removed"] = json!(removed);
         }
+        // JSON in the browser cannot distinguish OSC 0.0 from integer 0.
+        // Send the wire-type hints on initial sync and after an FX update.
+        let mut fx_changed = count == 1 || removed.iter().any(|k| k.starts_with("/fx/"));
         for (k, v) in &s.values {
             if last.values.get(k) != Some(v) {
+                fx_changed |= k.starts_with("/fx/");
                 last.values.insert(k.clone(), v.clone());
                 frame["values"][k] = v.clone();
             }
+        }
+        if fx_changed {
+            let ints: Vec<_> = s
+                .values
+                .range("/fx/".to_owned()..)
+                .take_while(|(path, _)| path.starts_with("/fx/"))
+                .filter(|(path, value)| path.contains("/par/") && value.is_i64())
+                .map(|(path, _)| path)
+                .collect();
+            frame["fxIntegers"] = json!(ints);
         }
         last.epoch = s.epoch;
         drop(s);

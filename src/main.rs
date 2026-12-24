@@ -2,6 +2,7 @@ mod control;
 mod dashboard;
 mod discovery;
 mod driver;
+mod fx;
 mod mcp;
 mod params;
 mod server;
@@ -224,7 +225,7 @@ async fn main() -> Result<()> {
     }
     let home = cli
         .home
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".xr-mix")))
+        .or_else(|| std::env::home_dir().map(|h| h.join(".xr-mix")))
         .context("Set --home")?;
     if let Action::Discover { json, mixer } = cli.action {
         let path = home.join("console.sqlite");
