@@ -1,11 +1,14 @@
 use crate::{Agent, State, Values};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
-pub struct Store(Mutex<Connection>);
+pub struct Store {
+    conn: Mutex<Connection>,
+    pub(crate) online: Mutex<std::collections::HashMap<String, usize>>,
+}
 
 #[derive(Clone)]
 pub struct Access {
@@ -16,22 +19,38 @@ pub struct Access {
     pub(crate) identity: String,
 }
 
-/// A capability tied to one credential and one arming interval. It stays
+/// A capability tied to one browser or one armed agent credential. It stays
 /// local, including when a proposal is sent to browsers for review.
 #[derive(Clone)]
-pub struct Permit {
-    db: Arc<Store>,
-    pub(crate) agent: Agent,
+pub enum Permit {
+    Agent {
+        db: Arc<Store>,
+        agent: Agent,
+    },
+    Browser {
+        db: Arc<Store>,
+        access: crate::sessions::BrowserSession,
+    },
 }
 
 impl Permit {
     pub fn check(&self) -> Result<()> {
-        let valid: bool = self.db.db().query_row(
+        let (db, agent) = match self {
+            Self::Browser { db, access } => {
+                ensure!(
+                    db.browser_active(&access.id),
+                    "Browser session expired or revoked"
+                );
+                return Ok(());
+            }
+            Self::Agent { db, agent } => (db, agent),
+        };
+        let valid: bool = db.db().query_row(
             "SELECT EXISTS(SELECT 1 FROM credentials WHERE hash=?1 AND name=?2
              AND kind='agent' AND expires>unixepoch()
              AND (SELECT value FROM settings WHERE key='arm')>unixepoch()
              AND (SELECT value FROM settings WHERE key='session')=?3)",
-            params![self.agent.identity, self.agent.name, self.agent.session],
+            params![agent.identity, agent.name, agent.session],
             |row| row.get(0),
         )?;
         ensure!(valid, "Agent control disarmed, expired or revoked");
@@ -39,7 +58,7 @@ impl Permit {
     }
 }
 
-fn digest(s: &str) -> String {
+pub(crate) fn digest(s: &str) -> String {
     format!("{:x}", Sha256::digest(s))
 }
 
@@ -61,7 +80,7 @@ pub fn name_ok(name: &str) -> Result<()> {
 }
 
 impl Store {
-    pub fn new(db: Connection) -> Result<Self> {
+    pub fn new(mut db: Connection) -> Result<Self> {
         db.busy_timeout(std::time::Duration::from_secs(2))?;
         db.execute_batch("
             CREATE TABLE IF NOT EXISTS scenes(name TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -80,10 +99,14 @@ impl Store {
                 [],
             )?;
         }
-        Ok(Self(Mutex::new(db)))
+        crate::sessions::init(&mut db)?;
+        Ok(Self {
+            conn: Mutex::new(db),
+            online: Mutex::default(),
+        })
     }
-    fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.0.lock().unwrap()
+    pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
     }
     pub fn save(&self, name: &str, values: &Values, overwrite: bool) -> Result<()> {
         name_ok(name)?;
@@ -172,36 +195,10 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("Agent control is disarmed or read-only"))?;
-        Ok(Permit {
+        Ok(Permit::Agent {
             db: self.clone(),
             agent,
         })
-    }
-    pub fn pair(&self) -> Result<String> {
-        let code = rand::random_range(10_000_000u32..100_000_000).to_string();
-        let mut db = self.db();
-        let tx = db.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO credentials VALUES (?1,'code','pair',unixepoch()+300)",
-            [digest(&code)],
-        )?;
-        tx.execute("INSERT OR REPLACE INTO settings VALUES ('attempts',0)", [])?;
-        tx.commit()?;
-        Ok(code)
-    }
-    // Query the live row so the dashboard also notices use, lockout, revocation
-    // and replacement by a second local process. We never persist a cleartext code.
-    pub fn pair_seconds(&self, code: &str) -> Result<Option<u64>> {
-        Ok(self
-            .db()
-            .query_row(
-                "SELECT expires-unixepoch() FROM credentials
-             WHERE kind='code' AND hash=?1 AND expires>unixepoch()
-             AND (SELECT value FROM settings WHERE key='attempts')<8",
-                [digest(code)],
-                |row| row.get::<_, u32>(0).map(u64::from),
-            )
-            .optional()?)
     }
     pub fn last_mixer(&self) -> Result<Option<IpAddr>> {
         Self::read_last_mixer(&self.db())
@@ -223,36 +220,6 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn exchange(&self, code: &str) -> Result<String> {
-        {
-            let db = self.db();
-            if db.execute(
-                "UPDATE settings SET value=value+1 WHERE key='attempts' AND value<8",
-                [],
-            )? == 0
-                || db.execute(
-                    "DELETE FROM credentials WHERE kind='code' AND hash=?1 AND expires>unixepoch()",
-                    [digest(code)],
-                )? == 0
-            {
-                bail!("Invalid or expired pairing code")
-            }
-        }
-        let session = secret();
-        self.issue("browser", &secret(), &session, 60 * 60 * 24 * 30)?;
-        Ok(session)
-    }
-    pub fn authenticate(&self, kind: &str, token: &str) -> Option<String> {
-        self.db()
-            .query_row(
-                "SELECT name FROM credentials WHERE kind=?1 AND hash=?2 AND expires>unixepoch()",
-                params![kind, digest(token)],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-    }
     pub fn revoke(&self, name: &str) -> Result<()> {
         self.revoke_if(name, None)
     }
@@ -269,13 +236,6 @@ impl Store {
         if removed > 0 {
             self.mcp_audit(&format!("Revoked access for {name}"))?;
         }
-        Ok(())
-    }
-    pub fn browsers_off(&self) -> Result<()> {
-        self.db().execute(
-            "DELETE FROM credentials WHERE kind IN ('browser','code')",
-            [],
-        )?;
         Ok(())
     }
     pub fn arm(&self, enabled: bool) -> Result<()> {
@@ -412,17 +372,17 @@ mod tests {
         let db = Store::new(Connection::open_in_memory()?)?;
         let code = db.pair()?;
         assert!(matches!(db.pair_seconds(&code)?, Some(1..=300)));
-        db.exchange(&code)?;
+        db.exchange(&code, true)?;
         assert_eq!(db.pair_seconds(&code)?, None);
         let code = db.pair()?;
         db.db().execute(
-            "UPDATE credentials SET expires=unixepoch() WHERE kind='code'",
+            "UPDATE browser_sessions SET expires=unixepoch() WHERE pending",
             [],
         )?;
         assert_eq!(db.pair_seconds(&code)?, None);
         let code = db.pair()?;
         for _ in 0..8 {
-            assert!(db.exchange("wrong").is_err());
+            assert!(db.exchange("wrong", true).is_err());
         }
         assert_eq!(db.pair_seconds(&code)?, None);
         let renewed = db.pair()?;

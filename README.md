@@ -12,7 +12,9 @@ Each build contains one executable with the browser console, fonts, terminal das
 - **Linux x86-64** · `xr-mix-linux-x86_64.tar.gz` (built on Ubuntu 24.04)
 - **Windows x64** · `xr-mix-windows-x86_64.zip`
 
-For a preview, sign in to GitHub and open the [CI run](https://github.com/arai-engineering/xr-mix/actions/workflows/ci.yml) for the pull request. Under **Artifacts**, download the matching platform ZIP and unzip it. For tagged builds, get the archive and its `.sha256` file from [Releases](https://github.com/arai-engineering/xr-mix/releases). The Mac build has no Developer ID signature or notarization.
+[Download the latest stable release](https://github.com/arai-engineering/xr-mix/releases/latest) and its matching `.sha256` file. Each successful merge build on `main` publishes a stable version. For a preview, sign in to GitHub and open the [CI run](https://github.com/arai-engineering/xr-mix/actions/workflows/ci.yml) for the pull request. Under **Artifacts**, download the matching platform ZIP and unzip it. Check the build in **Settings** or with `xr-mix --version`.
+
+The Mac build has no Developer ID signature or notarization.
 
 On macOS or Linux, open the directory containing both files. Verify the archive, extract it and start the simulator. Use `linux-x86_64` in place of `macos-arm64` for Linux.
 
@@ -90,9 +92,9 @@ export XR_MIXER=192.0.2.10
 
 ### Terminal dashboard and browser pairing
 
-The terminal is the local MCP supervisor. It shows the mixer connection, pairing code, console and MCP addresses, pending edits, agent permissions and recent tool calls. The web console handles metering and audio controls. Use an 80×24 terminal or larger for review.
+The terminal is the local MCP supervisor. It shows the mixer connection, local admin code, console and MCP addresses, browser sessions, pending edits, agent permissions and recent tool calls. The web console handles metering and audio controls. Use an 80×24 terminal or larger for review.
 
-![Terminal dashboard in demo mode with MCP writes disarmed and the demo token hidden](docs/terminal.png)
+![Terminal dashboard with named demo sessions and MCP writes disarmed](docs/terminal.png)
 
 **X disarms all agents immediately**, even during confirmation or an active batch. It clears pending edits and stops subsequent agent changes. Sent changes stay in place. Disarm leaves read access and browser controls available and does not mute the mixer.
 
@@ -102,17 +104,20 @@ The terminal is the local MCP supervisor. It shows the mixer connection, pairing
 | **A** or **R** | Approve or reject the entire selected proposal |
 | **2** | Inspect roles, remaining token lifetime and last use. Select an agent with **↑/↓** and press **V** to revoke access |
 | **3** | Inspect recent activity, including successful, pending and failed MCP tools |
+| **4** | Review sessions and pending invitations. Select with **↑/↓**, press **V**, then **Enter** to revoke one browser or cancel one invitation |
 | **Tab** | Cycle views. Use **Page Up/Down** or **Home/End** to navigate long lists |
 | **W** | Arm all control-capable agents for 15 minutes |
 | **Enter** or **Esc** | Confirm or cancel arming, approval, rejection or revocation |
-| **P** | Replace the pairing code and start a fresh five-minute countdown |
+| **P** | Issue a fresh local admin code. Guest invitations stay valid |
 | **H** | Hide or reveal the current code or temporary demo token |
 | **O** | Open the local web console |
 | **Q** or **Ctrl+C** | Shut down XR Mix and return to the shell |
 
-Open [the console](http://127.0.0.1:8787/) and enter the eight digits shown in the terminal, with or without the space. Pairing grants control of the physical mixer, so share codes only with trusted operators. The code disappears after one use, five minutes, eight attempts or replacement. Paired browsers remember the session for up to 30 days across restarts. Clearing cookies, switching browser profiles or changing the browser hostname can require another code.
+**Pair the host first.** On the computer running XR Mix, open [the local console](http://127.0.0.1:8787/) and enter the terminal's eight-digit code. This creates an administrator on the local listener. Keep this code private. With plain logs, run `xr-mix pair` in another terminal using the same private directory. Use [Settings → Sessions](#invite-a-guest) to add other people.
 
-With plain logs, run `xr-mix pair` in another terminal for a fresh code. Use `xr-mix unpair` to revoke all browser sessions. Use the same private directory as the running server. The simulator needs no pairing. Press **H** to show the temporary demo token or use `serve --demo --no-tui` to print it.
+**Upgrading from an earlier preview** preserves active browser cookies as Operators with their existing expiration dates. Unused old codes expire. To become the host admin, press **P** and choose **Settings → Enter a code** in the host browser. Switching sessions replaces access across tabs for that browser profile.
+
+The simulator opens as a demo admin without pairing. To try guest access, create an invitation and open the link in a private window on the same computer. Demo sessions are in memory. Press **H** to show the temporary demo MCP token or use `serve --demo --no-tui` to print it.
 
 The server checks the model, subscribes to changes, reads current settings and renews meter subscriptions over UDP 10024. It does not apply a scene at startup. When a write cannot be verified it stops the batch and resynchronizes. Changes before the failure may already have taken effect. Never assume a disconnected screen reflects the output state.
 
@@ -125,7 +130,7 @@ The server checks the model, subscribes to changes, reads current settings and r
 - **[Effects](docs/effects.md)** covers all 61 algorithms in the selector. Choose a slot to edit its controls, sends, returns and insert routing. Select a numeric readout for precise entry. Controls depend on the mixer’s reported parameters and firmware.
 - **Scenes** stores mixes on the host. Compare changes, select individual parameters, recall, and import or export JSON. Existing hardware snapshots expose names and recall scopes. Renaming is immediate. Use the manufacturer's editor to save, load or delete hardware slots.
 - **USB** controls the mixer's stereo recorder and player when storage is present. Wi-Fi carries levels and settings. It cannot deliver audio samples for DAW recording.
-- **Agents** manages authorization, pending approvals and recent activity. Locking a browser disables its controls only.
+- **Agents** lets the host admin manage authorization, pending approvals and recent activity. Locking a browser disables its controls only.
 
 ![Draggable equalizer in the demo](docs/equalizer.png)
 
@@ -133,16 +138,45 @@ The server checks the model, subscribes to changes, reads current settings and r
 
 [Preview the phone layout](docs/phone.png)
 
-The default listener is loopback only. To serve the console over HTTPS, replace the example address with the computer's private LAN IP.
+Run **one copy of XR Mix per mixer** on a computer that stays awake. Each trusted operator uses a browser on the same private network. Only the host needs the executable. The simulator and the default listener are limited to the host computer.
+
+For a live mixer, replace `192.0.2.20` with the **computer's** LAN IP. If XR Mix is already using that port, press **Q** in its dashboard before restarting with LAN access. Use the same private directory as your usual setup. Run `cert` once, then start the server. Keep your usual `--profile` and `--mixer` options if you use them.
 
 ```sh
 xr-mix cert 192.0.2.20
 xr-mix serve --listen 192.0.2.20:8787
 ```
 
-Transfer only the public `xr-mix-root.cer` file to your own devices over a trusted channel. Verify its origin before trusting it. On iOS follow [Apple's certificate trust instructions](https://support.apple.com/en-us/102390). Keep the private key and database on the server. Open the computer's HTTPS address on the phone and pair it. The Mac can still use loopback HTTP. The server certificate is valid for 180 days. A change to the LAN IP requires a new certificate. Back up the old identity files outside the app directory before generating a replacement.
+1. Transfer only the public `xr-mix-root.cer` file to each device over a trusted channel. Verify its origin, then install and trust the certificate on each device. On iOS follow [Apple's certificate trust instructions](https://support.apple.com/en-us/102390). Keep the private key and database on the host.
+2. Pair the host browser using its local address and terminal code. In **Settings → Sessions**, confirm that the displayed guest address uses the host's LAN IP and HTTPS.
+3. [Invite a guest](#invite-a-guest) for each device. Only the host needs the executable. The other devices use the browser and the public certificate.
+
+For **two physical mixers**, run two servers with different `--home` directories, `--mixer` addresses and listening ports. Use the right profile and certificate for each rig. When using the same host IP, open the consoles in separate browser profiles because cookies are shared across ports.
+
+The server certificate is valid for 180 days. When it expires or the host's LAN IP changes, stop XR Mix and move `server.key`, `server.pem` and `xr-mix-root.cer` to a private backup outside the app directory. Run `cert` with the current address, restart the server and replace the trusted certificate on each device.
 
 If LAN access fails, check [macOS Firewall settings](https://support.apple.com/en-gb/guide/mac-help/-mh11783/mac) and Wi-Fi client isolation. Do not expose this service or UDP 10024 to the public internet. Devices with direct access to the mixer's OSC port can bypass XR Mix controls.
+
+### Invite a guest
+
+1. In the host browser, open **Settings → Sessions**. Enter a recognizable name such as *Sam · drums*, choose a role and select a bus for Monitor.
+2. Select **Create invitation**. Ask the guest to scan the QR, open the copied private link, or enter the eight digits at the displayed address. They confirm with **Connect**. Share the invitation privately. Anyone who can reach the console and redeem it first gets that access.
+3. Repeat for each person. Up to 16 guest invitations can be pending together. Each has a separate session ID and a single-use code. The ID identifies the session in the list. Only the invitation grants access.
+
+![Host creating a monitor invitation in Settings. The example QR and code are from a stopped local simulator.](docs/sessions.png)
+
+| Role | Access |
+| --- | --- |
+| Viewer | Inspect the console, meters and stored scenes. No mixer writes. |
+| [Monitor](docs/monitor.png) | Adjust input sends 1–16 to one unlinked bus. Linked input channels can move together. No bus masters, Main LR, subgroup controls, FX or returns. |
+| Operator | Mix, change routing, manage scenes and control USB transport. |
+| Admin | All operator controls plus browser sessions and MCP supervision. Issued only on the host. |
+
+The server enforces each role. A monitor bus that becomes stereo linked stops accepting monitor edits. All browsers share one physical mix. Each tab has its own view and local lock.
+
+Codes last five minutes. Each failed guest code guess counts against all outstanding guest invitations, which close after eight misses. Stay on the issuing Settings page to show its QR again. If you lose a code, cancel that invitation and create another. Accepted sessions last up to 30 days, including across live server restarts.
+
+Use **Revoke** or **Cancel** next to one name in Settings, or press **4** in the terminal to manage individual sessions. A guest can choose **Leave session**. Sent mixer changes stay in place. To revoke every browser and unused invitation, run `xr-mix unpair` with the server's private directory, then press **P** to pair a new host admin.
 
 ### MCP
 
@@ -151,6 +185,8 @@ The default service includes MCP over Streamable HTTP at `/mcp`. Use `serve --mc
 ## Development
 
 ```sh
+bun test scripts/release.test.ts scripts/publish.test.ts
+bun scripts/release.ts check
 (cd web && bun install --frozen-lockfile && bun run check && bun run build)
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
@@ -160,10 +196,10 @@ cargo test --locked
 
 After changing the FX catalog, run `bun scripts/fx-types.ts` from the repository root and include the updated `src/fx-types.json`. The web check verifies that Rust and the console agree on every parameter type and choice count. The table also supports Rust-only builds.
 
-Pull requests, pushes to main and manual CI runs produce downloadable archives. Pushing a `v*` tag on a commit from main publishes all three archives and their SHA-256 files to GitHub Releases after CI passes.
+Pull requests and manual runs produce previews. After each merge, CI tests the exact commit on `main`, verifies all three archives, then creates the tag and stable release automatically. See [the release guide](docs/releases.md) for version numbering, retries and verification.
 
 The tests use simulated mixers and loopback sockets. No hardware is required. The console uses Canvas, SVG and native controls with local fonts. Assets are embedded at compile time. Building without `web/dist` supports MCP-only mode.
 
-XR Mix is independent of the mixer manufacturer. See the [X AIR protocol](https://cdn-media.empowertribe.com/fa303061bf2f48a7b07eba14e1c82271/X%20AIR%20Remote%20Control%20Protocol.pdf), [XR16 specifications](https://www.behringer.com/en/products/0605-AAC) and [X AIR FX reference](https://github.com/pmaillot/X32-Behringer/blob/master/XAir_fxparse1.c). The original console was tested on an XR16W running firmware 1.22. The expanded FX panels and soundcheck have simulator and loopback coverage. Their hardware behavior, physical phone use and USB recording with media still need verification.
+XR Mix is independent of the mixer manufacturer. See the [X AIR protocol](https://cdn-media.empowertribe.com/fa303061bf2f48a7b07eba14e1c82271/X%20AIR%20Remote%20Control%20Protocol.pdf), [XR16 specifications](https://www.behringer.com/en/products/0605-AAC) and [X AIR FX reference](https://github.com/pmaillot/X32-Behringer/blob/master/XAir_fxparse1.c). The original console was tested on an XR16W running firmware 1.22. The expanded FX panels, sessions and soundcheck have simulator and loopback coverage. Their hardware behavior, physical phone use and USB recording with media still need verification.
 
 [MIT license](LICENSE) · [Bundled frontend notices](web/public/licenses)

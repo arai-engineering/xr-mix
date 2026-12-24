@@ -33,7 +33,7 @@ impl std::fmt::Display for Stopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Agent batch stopped ({} applied). {}",
+            "Batch stopped ({} applied). {}",
             self.applied, self.reason
         )
     }
@@ -41,8 +41,22 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
-fn check_write(permit: Option<&Permit>, applied: usize) -> Result<()> {
+fn check_write(
+    permit: Option<&Permit>,
+    applied: usize,
+    change: &Change,
+    values: &Values,
+) -> Result<()> {
     if let Some(permit) = permit {
+        if let Permit::Browser { access, .. } = permit
+            && !access.allows_change(change, values)
+        {
+            return Err(Stopped {
+                applied,
+                reason: anyhow::anyhow!("Monitor assignment changed"),
+            }
+            .into());
+        }
         permit
             .check()
             .map_err(|reason| Stopped { applied, reason })?;
@@ -432,7 +446,7 @@ impl<'a> Live<'a> {
             let packet = message(&c.path, vec![arg])?;
             loop {
                 self.socket.writable().await?;
-                check_write(permit, i)?;
+                check_write(permit, i, c, &self.state.read().await.values)?;
                 match self.socket.try_send(&packet) {
                     Ok(_) => break,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
@@ -911,7 +925,7 @@ async fn demo_batch(
             tokio::task::yield_now().await;
             s = state.write().await;
         }
-        check_write(permit, i)?;
+        check_write(permit, i, &change, &s.values)?;
         fx::check_algorithm(&change.path, fx, &s.values)?;
         params::validate(&change, &s.values)?;
         demo_apply(&mut s.values, change);

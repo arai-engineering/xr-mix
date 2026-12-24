@@ -1,7 +1,16 @@
 export type Value = string | number
 export type Values = Record<string, Value>
 export type Change = { path: string, value: Value }
+export interface Session {
+  id: string
+  name: string
+  role: 'admin'|'viewer'|'operator'|'monitor'
+  bus: number|null
+}
+export const roleNames = {admin:'Admin',viewer:'Viewer',operator:'Operator',monitor:'Monitor'}
 interface MixerState {
+  version:string
+  session: Session
   demo: boolean
   connected: boolean
   armed: boolean
@@ -20,14 +29,15 @@ interface MixerState {
 }
 
 const blank = (): MixerState => ({
-  demo: false, connected: false, armed: false, model: '', mixer_ip: null, firmware: '',
+  session: {id:'', name:'', role:'viewer', bus:null},
+  version:'', demo: false, connected: false, armed: false, model: '', mixer_ip: null, firmware: '',
   values: {}, fxIntegers: null, meters: {}, scenes: [], agents: [], viewers: [], activity: [], pending: []
 })
 
 export const mixer = $state(blank())
 export const ui = $state({
   page: 'Mixer', detail: 'EQ', selected: '/ch/01', bank: '1–8', send: 0,
-  locked: false, pairing: false, online: false, message: '', fault: false,
+  locked: false, pairing: false, joining: false, online: false, message: '', fault: false,
   fine: false, peakReset: 0, peakHold: 1300, clipAt: -0.1, layers: {} as Record<string, string[]>
 })
 
@@ -114,13 +124,16 @@ function patch(state: Partial<MixerState> & {removed?:string[]}, fresh = false) 
   }
 }
 
-async function api(url: string, body?: object) {
-  const res = await fetch('/api/' + url, body === undefined ? {cache:'no-store'} : {
+export async function api(url: string, body?: object, method = 'GET') {
+  const res = await fetch('/api/' + url, body === undefined ? {method,cache:'no-store'} : {
     method:'POST', headers:{ 'Content-Type':'application/json' }, body: JSON.stringify(body)
   })
   if (res.status === 401) {
+    // A failed invitation must leave the current session intact.
+    if (url === 'pair') throw new Error('Invalid or expired code. Request a new code from the host.')
+    disconnect()
+    Object.assign(mixer, blank())
     ui.pairing = true
-    if (url === 'pair') throw new Error('Invalid or expired code. Request a new code in the terminal.')
   }
   const data = await res.json()
   if (!res.ok) throw new Error(data.error ?? 'Request failed')
@@ -129,10 +142,34 @@ async function api(url: string, body?: object) {
 
 let socket: WebSocket | undefined
 let retry: ReturnType<typeof setTimeout>
+let generation = 0
+function disconnect() {
+  generation++
+  clearTimeout(retry)
+  ui.online = false
+  socket?.close()
+  socket = undefined
+}
+
+// Other tabs on this origin share the cookie. Never leave a guest on an old
+// admin socket or show a different identity from the one sending commands.
+const tabs = typeof BroadcastChannel==='undefined' ? null : new BroadcastChannel('xr-mix-session')
+if (tabs) tabs.onmessage = ()=>location.reload()
+
 export async function connect() {
   clearTimeout(retry)
+  const request = ++generation
   try {
     const data: MixerState = await api('state')
+    if (request!==generation) return
+    if (data.session.id!==mixer.session.id) {
+      ui.page = 'Mixer'
+      ui.bank = '1–8'
+      ui.send = 0
+      ui.locked = false
+      ui.selected = '/ch/01'
+      ui.message = ''
+    }
     patch(data, true)
     ui.pairing = false
     const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws')
@@ -162,19 +199,41 @@ export async function connect() {
       if (!ui.pairing) retry = setTimeout(connect, 1600)
     }
   } catch {
+    if (request!==generation) return
     ui.online = false
     if (!ui.pairing) retry = setTimeout(connect, 2200)
   }
 }
 export async function pair(code: string) {
   await api('pair',{code})
-  socket?.close()
-  socket = undefined
+  disconnect()
+  tabs?.postMessage('paired')
   await connect()
-  if (ui.pairing) throw new Error('Could not open the session. Allow cookies for XR Mix and reload this page.')
+  if (ui.pairing || !socket) throw new Error('Could not open the session. Allow cookies for XR Mix and reload this page.')
 }
-export function writable() {
-  return ui.online && !ui.locked && (mixer.demo || mixer.connected)
+
+export async function leave() {
+  try {
+    await api('leave',{})
+    disconnect()
+    tabs?.postMessage('left')
+    location.reload()
+  } catch (error) { notify((error as Error).message,true) }
+}
+
+export function standaloneBus(bus:number) {
+  const first = bus%2 ? bus : bus-1
+  return buses.includes('/bus/'+bus) && number('/config/buslink/'+first+'-'+(first+1),-1)===0
+}
+
+export function writable(path?:string) {
+  if (!ui.online || ui.locked || !(mixer.demo || mixer.connected)) return false
+  const {role,bus}=mixer.session
+  if (role==='admin' || role==='operator') return true
+  if (role!=='monitor' || !bus || !standaloneBus(bus) || !path ||
+      !channels.some(id=>path===mixPath(id,bus,'fader'))) return false
+  const tap=number(path.replace(/level$/,'tap'),-1)
+  return tap>=0 && tap<=4
 }
 
 export async function command(body: Record<string,unknown>, message?: string) {
@@ -182,6 +241,11 @@ export async function command(body: Record<string,unknown>, message?: string) {
     notify(ui.locked ? 'Unlock the console first' : 'Reconnecting to server', true)
     return
   }
+  const role=mixer.session.role
+  if (role==='viewer' && body.action!=='scene') return
+  if (role==='monitor' && !(body.action==='set' && Array.isArray(body.changes) &&
+      body.changes.every(c=>writable(c.path)))) return
+  if (role!=='admin' && ['arm','disarm','approve','reject','revoke'].includes(String(body.action))) return
   try {
     const result = await api('command',body)
     if (message) notify(message)
@@ -190,7 +254,7 @@ export async function command(body: Record<string,unknown>, message?: string) {
 }
 
 export function change(changes: Change[], warning?: string) {
-  if (!writable() || !changes.length) return
+  if (!changes.length || !changes.every(c=>writable(c.path))) return
   if (warning && !window.confirm(warning)) return
   return command({action:'set', changes, confirm: Boolean(warning)})
 }

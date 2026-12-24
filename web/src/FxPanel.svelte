@@ -211,8 +211,11 @@
   .vintage :global(.dial),.amp :global(.dial){background:repeating-conic-gradient(#10100d 0 3deg,#403c37 4deg 6deg);box-shadow:0 0 0 1px #000,0 4px 5px #000d}
   .vintage :global(.dial i),.amp :global(.dial i){background:radial-gradient(#28251f,#151311);inset:13%}
   .vintage :global(.dial i:after),.amp :global(.dial i:after){background:#f8eaca;inset:-16% 46% 63%}
+  .parameters:has(.choice){display:flex;flex-wrap:wrap}
+  .parameters:has(.choice)>:global(*){flex:1 1 88px}
+  .parameters:has(.choice)>.choice{flex-basis:max-content}
   .choice{display:grid;justify-items:center;gap:9px;min-width:0}
-  .choice select{max-width:100%;font:500 12px var(--mono);color:var(--accent);padding:7px 4px}
+  .choice select{max-width:100%;font:500 12px var(--mono);color:var(--accent);padding-block:7px}
   .graphic .bank{flex-basis:100%}
   .graphic .parameters{display:flex;flex-wrap:nowrap;overflow-x:auto;padding:3px 3px 8px;gap:3px}
   .graphic :global(.control){min-width:54px;flex:1}

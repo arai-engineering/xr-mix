@@ -2,6 +2,7 @@ use crate::{
     App,
     dashboard::{self, Dashboard},
     discovery::{self, Mixer},
+    sessions::BrowserSession,
 };
 use anyhow::{Result, bail};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -136,12 +137,31 @@ pub struct Supervisor {
     pub change: usize,
     pub agent: usize,
     pub activity: usize,
+    pub sessions: Option<Vec<BrowserSession>>,
+    pub browser: usize,
     pub confirm: Option<Confirmation>,
     pub busy: bool,
     selected: Option<String>,
 }
 
 impl Supervisor {
+    pub fn tabs(&self) -> usize {
+        if self.sessions.is_some() { 4 } else { 3 }
+    }
+
+    pub fn selected_browser(&self) -> Option<&BrowserSession> {
+        self.sessions.as_ref()?.get(self.browser)
+    }
+
+    fn set_sessions(&mut self, sessions: Vec<BrowserSession>) {
+        // Online status, pairing and expiry can reorder or remove rows.
+        self.browser = self
+            .selected_browser()
+            .and_then(|current| sessions.iter().position(|s| s.id == current.id))
+            .unwrap_or_else(|| self.browser.min(sessions.len().saturating_sub(1)));
+        self.sessions = Some(sessions);
+    }
+
     fn cancel(&mut self) {
         self.confirm = None;
     }
@@ -163,6 +183,9 @@ impl Supervisor {
             let valid = match cmd["action"].as_str() {
                 Some("arm") => !s.armed && s.connected,
                 Some("revoke") => s.access.iter().any(|a| a.identity == cmd["identity"]),
+                Some("revoke_browser") => self
+                    .selected_browser()
+                    .is_some_and(|b| matches_browser(b, cmd)),
                 Some("reject" | "approve") => {
                     s.armed
                         && s.pending
@@ -209,9 +232,10 @@ impl Supervisor {
             return Ok(None);
         }
         match k {
-            Tab => self.tab = (self.tab + 1) % 3,
-            BackTab => self.tab = (self.tab + 2) % 3,
+            Tab => self.tab = (self.tab + 1) % self.tabs(),
+            BackTab => self.tab = (self.tab + self.tabs() - 1) % self.tabs(),
             Char(c @ '1'..='3') => self.tab = (c as u8 - b'1') as usize,
+            Char('4') if self.sessions.is_some() => self.tab = 3,
             Char('w') => {
                 anyhow::ensure!(
                     !self.busy && !s.armed,
@@ -250,6 +274,20 @@ impl Supervisor {
                     json!({"action":"revoke","name":a.name,"identity":a.identity}),
                 );
             }
+            Char('v') if self.tab == 3 => {
+                let Some(b) = self.selected_browser() else {
+                    bail!("No browser session or invitation selected")
+                };
+                let verb = if b.pending {
+                    "Cancel invitation"
+                } else {
+                    "Revoke browser access"
+                };
+                self.ask(
+                    format!("{verb} for {} ({})?", b.name, browser_role(b)),
+                    json!({"action":"revoke_browser","id":b.id,"pending":b.pending}),
+                );
+            }
             Left | Right if self.tab == 0 && !s.pending.is_empty() => {
                 let n = s.pending.len();
                 self.request = (self.request + if k == Right { 1 } else { n - 1 }) % n;
@@ -263,6 +301,10 @@ impl Supervisor {
                         s.pending.get(self.request).map_or(0, |p| p.changes.len()),
                     ),
                     1 => (&mut self.agent, s.access.len()),
+                    3 => (
+                        &mut self.browser,
+                        self.sessions.as_ref().map_or(0, Vec::len),
+                    ),
                     _ => (&mut self.activity, s.mcp_activity.len()),
                 };
                 let limit = len.saturating_sub(1);
@@ -281,8 +323,40 @@ impl Supervisor {
     }
 }
 
+pub(crate) fn browser_role(b: &BrowserSession) -> String {
+    match (b.role.as_str(), b.bus) {
+        ("admin", _) => "Admin".into(),
+        ("operator", _) => "Operator".into(),
+        ("monitor", Some(bus)) => format!("Monitor bus {bus}"),
+        ("viewer", _) => "Viewer".into(),
+        _ => "Unknown".into(),
+    }
+}
+
+fn matches_browser(b: &BrowserSession, command: &serde_json::Value) -> bool {
+    command["id"] == b.id && command["pending"] == b.pending
+}
+
 async fn execute(app: App, body: serde_json::Value) -> Result<String> {
     let action = body["action"].as_str().unwrap_or_default().to_owned();
+    if action == "revoke_browser" {
+        // Recheck at confirmation, including the interval between UI refreshes.
+        let Some(target) = app
+            .db
+            .browser_sessions()?
+            .into_iter()
+            .find(|b| matches_browser(b, &body))
+        else {
+            bail!("Browser session changed. Review it again.")
+        };
+        app.db.revoke_browser(&target.id)?;
+        return Ok(if target.pending {
+            "Invitation canceled"
+        } else {
+            "Browser access revoked"
+        }
+        .into());
+    }
     let result = app.command(None, body).await?;
     Ok(match action.as_str() {
         "arm" => "Agent control enabled for 15 minutes".into(),
@@ -327,6 +401,7 @@ pub async fn monitor(
     let mut keys = VecDeque::new();
     let mut job: Option<tokio::task::JoinHandle<Result<String>>> = None;
     let mut message_at = start;
+    let mut refresh_sessions = start;
     let mut ticks = tokio::time::interval(Duration::from_millis(70));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -340,13 +415,24 @@ pub async fn monitor(
             message_at = Instant::now();
             view.busy = false;
         }
+        if !mcp_only && Instant::now() >= refresh_sessions {
+            match app.db.browser_sessions() {
+                Ok(sessions) => view.set_sessions(sessions),
+                Err(error) => {
+                    view.set_sessions(Vec::new());
+                    notice = format!("Could not list browser sessions. {error}");
+                    message_at = Instant::now();
+                }
+            }
+            refresh_sessions = Instant::now() + Duration::from_secs(1);
+        }
         let seconds = code
             .as_deref()
             .map(|c| app.db.pair_seconds(c))
             .transpose()?
             .flatten();
         if seconds.is_none() && code.take().is_some() {
-            notice = "Code no longer active. Press P to pair another browser.".to_owned();
+            notice = "Local admin code inactive. Press P for a new one.".to_owned();
             message_at = Instant::now();
         }
         let state = app.state.read().await;
@@ -399,6 +485,9 @@ pub async fn monitor(
         drop(state);
         match command {
             Ok(Some(body)) => {
+                if body["action"] == "revoke_browser" {
+                    refresh_sessions = Instant::now();
+                }
                 if matches!(body["action"].as_str(), Some("approve" | "reject")) {
                     // Verification may take seconds. Never block keyboard
                     // processing, especially the emergency stop, on the driver.
@@ -416,7 +505,7 @@ pub async fn monitor(
                 KeyCode::Char('p') if !mcp_only && !demo => {
                     code = Some(app.db.pair()?);
                     hidden = false;
-                    notice = "New code ready. Previous codes have expired.".into();
+                    notice = "New local admin code ready. Guest invitations stay valid.".into();
                 }
                 KeyCode::Char('h') if code.is_some() || token.is_some() => {
                     hidden = !hidden;
@@ -438,8 +527,95 @@ pub async fn monitor(
 }
 
 #[cfg(test)]
+pub(crate) fn example_session(id: &str, name: &str, pending: bool) -> BrowserSession {
+    BrowserSession {
+        id: id.into(),
+        name: name.into(),
+        role: "monitor".into(),
+        bus: Some(3),
+        expires: time::OffsetDateTime::now_utc().unix_timestamp() + 1800,
+        pending,
+        online: !pending,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn browser_confirmation_tracks_ids_and_pending_state() -> Result<()> {
+        use KeyCode::{BackTab, Char, Down, Enter, Esc, Tab};
+        let state = crate::State::default();
+        let mut ui = Supervisor::default();
+        ui.input(Char('4'), &state, 6)?;
+        assert_eq!(ui.tab, 0); // MCP-only has no browser sessions.
+        let first = || example_session("id1", "Keys", false);
+        let second = || example_session("id2", "Vocal", true);
+        ui.set_sessions(vec![first(), second()]);
+        ui.input(BackTab, &state, 6)?;
+        assert_eq!(ui.tab, 3);
+        ui.input(Down, &state, 6)?;
+        ui.input(Char('v'), &state, 6)?;
+        ui.set_sessions(vec![second(), first()]);
+        ui.sync(&state);
+        assert_eq!(ui.browser, 0);
+        let cancel = ui.input(Enter, &state, 6)?.unwrap();
+        assert_eq!(cancel["id"], "id2");
+        assert_eq!(cancel["pending"], true);
+
+        ui.input(Char('v'), &state, 6)?;
+        ui.set_sessions(vec![example_session("id2", "Vocal", false), first()]);
+        ui.sync(&state);
+        assert!(ui.confirm.is_none() && ui.input(Enter, &state, 6)?.is_none());
+        ui.input(Char('v'), &state, 6)?;
+        ui.set_sessions(vec![example_session("other", "Vocal", false)]);
+        ui.sync(&state);
+        assert!(ui.confirm.is_none() && ui.input(Enter, &state, 6)?.is_none());
+
+        ui.input(Tab, &state, 6)?;
+        assert_eq!(ui.tab, 0);
+        ui.input(Char('4'), &state, 6)?;
+        ui.input(Char('v'), &state, 6)?;
+        ui.input(Esc, &state, 6)?;
+        assert!(ui.input(Enter, &state, 6)?.is_none());
+        ui.input(Char('v'), &state, 6)?;
+        let revoke = ui.input(Enter, &state, 6)?.unwrap();
+        assert_eq!(revoke["id"], "other");
+        assert_eq!(revoke["pending"], false);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminal_revokes_one_browser_and_cancels_the_other_invite() -> Result<()> {
+        use KeyCode::{Char, Enter};
+        let app = crate::test_app().await;
+        let first = app.db.invite("Drums", "monitor", Some(3))?;
+        let second = app.db.invite("Keys", "viewer", None)?;
+        let state = crate::State::default();
+        let mut ui = Supervisor::default();
+        ui.set_sessions(app.db.browser_sessions()?);
+        ui.input(Char('4'), &state, 6)?;
+        let confirm = |ui: &mut Supervisor| -> Result<serde_json::Value> {
+            ui.input(Char('v'), &state, 6)?;
+            Ok(ui.input(Enter, &state, 6)?.unwrap())
+        };
+
+        // An invitation can be used after the last screen refresh.
+        let stale = confirm(&mut ui)?;
+        let token = app.db.exchange(&first.code, false)?;
+        assert!(execute(app.clone(), stale).await.is_err());
+        assert!(app.db.browser(&token, false).is_some());
+        ui.set_sessions(app.db.browser_sessions()?);
+        execute(app.clone(), confirm(&mut ui)?).await?;
+        assert!(app.db.browser(&token, false).is_none());
+        ui.set_sessions(app.db.browser_sessions()?);
+        assert_eq!(ui.selected_browser().unwrap().id, second.id);
+        execute(app.clone(), confirm(&mut ui)?).await?;
+        assert!(app.db.browser_sessions()?.is_empty());
+        assert!(app.db.exchange(&second.code, false).is_err());
+        Ok(())
+    }
+
     #[test]
     fn auto_connect_only_when_unambiguous_and_expected() {
         let a = Mixer {

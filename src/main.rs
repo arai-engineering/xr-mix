@@ -6,6 +6,7 @@ mod fx;
 mod mcp;
 mod params;
 mod server;
+mod sessions;
 mod setup;
 mod store;
 mod terminal;
@@ -129,8 +130,15 @@ async fn test_app() -> App {
     app
 }
 
+// CI supplies the exact version for this merge or preview. Source builds
+// without a CI stamp use the package version for this release series.
+const VERSION: &str = match option_env!("XR_MIX_BUILD_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version = VERSION, about)]
 struct Cli {
     /// Private credentials, sessions and scenes. Use a distinct directory per mixer.
     #[arg(long, env = "XR_MIX_HOME", global = true)]
@@ -174,7 +182,7 @@ enum Action {
         #[arg(long, env = "XR_PROFILE")]
         profile: Option<PathBuf>,
     },
-    /// Print a new five-minute single-use browser pairing code.
+    /// Print a new five-minute admin code for the host browser.
     Pair,
     /// Revoke all browser sessions.
     Unpair,
@@ -333,7 +341,7 @@ async fn main() -> Result<()> {
                 run.await?;
             }
         }
-        Action::Pair => println!("Pairing code: {}", db.pair()?),
+        Action::Pair => println!("Local admin code: {}", db.pair()?),
         Action::Unpair => db.browsers_off()?,
         Action::Agent { name, read_only } => {
             let token = store::secret();

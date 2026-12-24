@@ -1,4 +1,4 @@
-//! Terminal view for MCP operators. Mixer data stays in the browser.
+//! Terminal supervision for agents and browsers. Mixer data stays in the browser.
 use crate::{State, terminal::Supervisor};
 use ratatui::{
     Frame,
@@ -106,14 +106,14 @@ fn header(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
     }
 }
 
-fn pairing(d: &Dashboard<'_>) -> Line<'static> {
+fn pairing(d: &Dashboard<'_>, compact: bool) -> Line<'static> {
     let Some((code, seconds)) = d
         .code
         .filter(|(code, t)| *t > 0 && code.len() == 8 && code.bytes().all(|c| c.is_ascii_digit()))
     else {
         return Line::from(vec![
             " P ".fg(BG).bg(TEAL).bold(),
-            "  New pairing code".fg(TEXT),
+            "  New local admin code".fg(TEXT),
         ]);
     };
     let digits = if d.hidden {
@@ -121,13 +121,16 @@ fn pairing(d: &Dashboard<'_>) -> Line<'static> {
     } else {
         format!("  {} {}  ", &code[..4], &code[4..])
     };
+    let label = if compact { "Local admin " } else { "" };
+    let expiry = if compact {
+        format!(" {}", countdown(seconds))
+    } else {
+        format!("   {} left", countdown(seconds))
+    };
     Line::from(vec![
+        label.fg(TEXT),
         digits.fg(BG).bg(if d.hidden { DIM } else { TEAL }).bold(),
-        format!("   {:02}:{:02} left", seconds / 60, seconds % 60).fg(if seconds <= 60 {
-            AMBER
-        } else {
-            TEXT
-        }),
+        expiry.fg(if seconds <= 60 { AMBER } else { TEXT }),
     ])
 }
 
@@ -154,8 +157,10 @@ fn addresses(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
                 clean(token)
             };
             lines.push(Line::from(text.fg(AMBER)));
+        } else if d.state.demo {
+            lines.push(Line::from("Demo token revoked".fg(DIM)));
         } else if !d.mcp_only {
-            lines.push(pairing(d));
+            lines.push(pairing(d, true));
         }
         let suffix = if d.mcp_only { "mcp" } else { "" };
         lines.push(Line::from(format!("{local}{suffix}").fg(TEXT)));
@@ -181,16 +186,16 @@ fn addresses(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
     }
     let [left, right] = columns(area);
     let tag = if d.code.is_some() { " Single use " } else { "" };
-    let code = panel(frame, left, "PAIRING CODE", tag.fg(DIM));
+    let code = panel(frame, left, "LOCAL ADMIN CODE", tag.fg(DIM));
     let hint = if d.code.is_none() {
-        "Current sessions stay active"
+        "Invite guests from Settings"
     } else if d.hidden {
         "Press H to reveal"
     } else {
-        "Enter in a new browser"
+        "Use on this computer only"
     };
     frame.render_widget(
-        Paragraph::new(vec![pairing(d), Line::from(hint.fg(DIM))]).centered(),
+        Paragraph::new(vec![pairing(d, false), Line::from(hint.fg(DIM))]).centered(),
         code,
     );
     let console = panel(
@@ -243,12 +248,12 @@ fn permissions(frame: &mut Frame, row: Rect, d: &Dashboard<'_>, now: i64) {
 fn tabs(frame: &mut Frame, row: Rect, d: &Dashboard<'_>) {
     let count = d.state.pending.len();
     let mut line = Line::default();
-    let names = if row.width >= 47 {
-        ["Approvals", "Agents", "Activity"]
+    let names = if row.width >= 52 {
+        ["Approvals", "Agents", "Activity", "Sessions"]
     } else {
-        ["Req", "IDs", "Log"]
+        ["Req", "IDs", "Log", "Web"]
     };
-    for (i, title) in names.into_iter().enumerate() {
+    for (i, title) in names.into_iter().take(d.view.tabs()).enumerate() {
         let suffix = if i == 0 && count > 0 {
             format!(" ({count})")
         } else {
@@ -264,10 +269,11 @@ fn tabs(frame: &mut Frame, row: Rect, d: &Dashboard<'_>) {
             tab.fg(DIM)
         });
     }
-    frame.render_widget(line, row);
-    if row.width >= 66 {
-        frame.render_widget(Line::from("Tab  Next view ".fg(DIM)).right_aligned(), row);
+    let next = "Tab  Next view ";
+    if line.width() + next.len() < usize::from(row.width) {
+        frame.render_widget(Line::from(next.fg(DIM)).right_aligned(), row);
     }
+    frame.render_widget(line, row);
 }
 
 fn activity(frame: &mut Frame, area: Rect, d: &Dashboard<'_>, first: usize) {
@@ -499,6 +505,74 @@ fn agents(frame: &mut Frame, area: Rect, d: &Dashboard<'_>, now: i64) {
     }
 }
 
+fn sessions(frame: &mut Frame, area: Rect, d: &Dashboard<'_>, now: i64) {
+    let list = d.view.sessions.as_deref().unwrap_or_default();
+    let position = if list.is_empty() {
+        String::new()
+    } else {
+        format!(" {} / {} ", d.view.browser + 1, list.len())
+    };
+    let inner = panel(frame, area, "BROWSER SESSIONS", position.fg(DIM));
+    let compact = inner.width < 55;
+    let [guide, labels, table] = Layout::vertical([
+        Length(u16::from(inner.height >= 4 || list.is_empty())),
+        Length(u16::from(!compact && !list.is_empty())),
+        Fill(1),
+    ])
+    .areas(inner);
+    let hint = if inner.width >= 62 {
+        "O  Open console → Settings → Sessions to create a guest QR code"
+    } else {
+        "O → Settings → Sessions"
+    };
+    frame.render_widget(hint.fg(TEAL), guide);
+    if list.is_empty() {
+        frame.render_widget("No sessions or invitations".fg(DIM), table);
+        return;
+    }
+    frame.render_widget(
+        "  Status    Role             Expires in   Name".fg(DIM),
+        labels,
+    );
+    let visible = usize::from(table.height / if compact { 2 } else { 1 });
+    let start = (d.view.browser + 1).saturating_sub(visible);
+    let mut rows = table.rows();
+    for (index, b) in list.iter().enumerate().skip(start).take(visible) {
+        let selected = index == d.view.browser;
+        let (status, color) = if b.pending {
+            ("Pending", AMBER)
+        } else if b.online {
+            ("Online", TEAL)
+        } else {
+            ("Offline", DIM)
+        };
+        let role = crate::terminal::browser_role(b);
+        let ttl = relative(b.expires.saturating_sub(now));
+        let cursor = if selected {
+            "▸ ".fg(TEAL)
+        } else {
+            "  ".into()
+        };
+        let mut line = Line::from(vec![cursor, format!("{status:<9} ").fg(color)]);
+        if !compact {
+            line.push_span(format!("{role:<16} ").fg(TEXT));
+            line.push_span(format!("{ttl:<12} ").fg(DIM));
+        }
+        line.push_span(clean(&b.name).fg(TEXT));
+        frame.render_widget(
+            if selected {
+                line.bg(TRACK).bold()
+            } else {
+                line
+            },
+            rows.next().unwrap(),
+        );
+        if compact {
+            frame.render_widget(format!("  {role} · {ttl}").fg(DIM), rows.next().unwrap());
+        }
+    }
+}
+
 fn help(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
     let [info, actions, keys_row] = Layout::vertical([Length(1), Length(1), Length(1)]).areas(area);
     if d.view.busy || !d.notice.is_empty() {
@@ -508,6 +582,15 @@ fn help(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
             clean(d.notice)
         };
         frame.render_widget(Line::from(notice.fg(AMBER)).left_aligned(), info);
+    } else if d.view.tab == 3 {
+        let access = match (d.state.demo, d.listen.ip().is_loopback(), info.width) {
+            (true, _, 60..) => "Demo guests stay on this host · Try a private browser window",
+            (true, _, _) => "Demo guests stay on this host",
+            (_, true, 60..) => "Local only · Use cert and serve --listen for LAN guests",
+            (_, true, _) => "Local only · LAN via --listen",
+            (_, false, _) => "LAN guests use HTTPS",
+        };
+        frame.render_widget(Line::from(access.fg(DIM)).centered(), info);
     } else if !d.mcp_only && info.width >= 36 {
         let (local, lan) = urls(d);
         let mut endpoint = Line::from(vec!["MCP  ".fg(DIM), format!("{local}mcp").fg(TEXT)]);
@@ -518,12 +601,23 @@ fn help(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
         }
         frame.render_widget(endpoint.centered(), info);
     }
+    let views = if d.view.sessions.is_some() {
+        "1–4 Select view"
+    } else {
+        "1–3 Select view"
+    };
+    let browser_action = match d.view.selected_browser() {
+        Some(b) if b.pending => "V Cancel invite  ↑↓ Select",
+        Some(_) => "V Revoke session  ↑↓ Select",
+        None => "O  Open console → Settings",
+    };
     if area.width < 66 {
         let context = match d.view.tab {
             0 if !d.state.pending.is_empty() => "A Approve  R Reject  ←→ Req  ↑↓",
             1 if !d.state.access.is_empty() => "V Revoke  ↑↓ Select",
             2 => "↑↓ Scroll",
-            _ => "1–3 Select view",
+            3 => browser_action,
+            _ => views,
         };
         let keys = if d.mcp_only {
             if d.demo_token.is_some() {
@@ -531,10 +625,14 @@ fn help(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
             } else {
                 "W Arm  Q Quit"
             }
-        } else if d.state.demo {
+        } else if d.state.demo && d.demo_token.is_some() {
             "W Arm  H Token  O Open  Q Quit"
+        } else if d.state.demo {
+            "W Arm  O Open  Q Quit"
+        } else if d.code.is_some() {
+            "W Arm  P Admin  H Mask  O Web  Q"
         } else {
-            "W Arm  P Code  H Mask  O Open  Q"
+            "W Arm  P Admin  O Open  Q Quit"
         };
         frame.render_widget(context.fg(TEAL), actions);
         frame.render_widget(keys.fg(TEXT), keys_row);
@@ -546,7 +644,8 @@ fn help(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
         }
         1 if !d.state.access.is_empty() => "V Revoke   ↑↓ Select agent",
         2 => "↑↓ PgUp PgDn Scroll activity",
-        _ => "1–3 Select view",
+        3 => browser_action,
+        _ => views,
     };
     frame.render_widget(Line::from(action.fg(TEAL)).centered(), actions);
     let mut shortcuts = String::from("W Arm 15m   Q Quit");
@@ -556,8 +655,8 @@ fn help(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
         } else {
             "   H Hide token"
         });
-    } else if !d.mcp_only {
-        shortcuts.push_str("   P New code");
+    } else if !d.mcp_only && !d.state.demo {
+        shortcuts.push_str("   P Admin code");
         if d.code.is_some() {
             shortcuts.push_str(if d.hidden { "   H Show" } else { "   H Hide" });
         }
@@ -618,13 +717,14 @@ pub fn draw(frame: &mut Frame, d: &Dashboard<'_>) {
     permissions(frame, status, d, now);
     addresses(frame, access, d);
     if tiny {
-        frame.render_widget("Expand terminal for MCP review".fg(AMBER), body);
+        frame.render_widget("Expand terminal for review".fg(AMBER), body);
         frame.render_widget("Q Quit".fg(DIM), foot);
     } else {
         tabs(frame, tabs_row, d);
         match d.view.tab {
             0 => approvals(frame, body, d),
             1 => agents(frame, body, d, now),
+            3 => sessions(frame, body, d, now),
             _ => activity(frame, body, d, d.view.activity),
         }
         help(frame, foot, d);
@@ -691,6 +791,7 @@ mod tests {
         for expected in [
             "LIVE",
             "XR16W",
+            "LOCAL ADMIN CODE",
             "1234 5678",
             "03:27",
             "01:02:03",
@@ -727,7 +828,70 @@ mod tests {
             }
         }
         d.code = None;
-        assert!(screen(80, 24, &d).contains("New pairing code"));
+        assert!(screen(80, 24, &d).contains("New local admin code"));
+    }
+
+    #[test]
+    fn browser_sessions_show_roles_and_access_without_credentials() {
+        use crate::terminal::example_session;
+        let mut state = State::default();
+        let mut v = Supervisor::default();
+        v.tab = 3;
+        let mut guest = example_session("never-display-id", "Keys", false);
+        guest.role = "viewer".into();
+        guest.bus = None;
+        guest.online = false;
+        v.sessions = Some(vec![
+            example_session("private-id", "Voice\u{202e}", true),
+            example_session("other-id", "Drummer", false),
+            guest,
+        ]);
+        let mut d = view(&state, &v);
+        let page = screen(80, 24, &d);
+        for text in [
+            "4 Sessions",
+            "Pending",
+            "Online",
+            "Offline",
+            "Voice",
+            "Drummer",
+            "Keys",
+            "Monitor bus 3",
+            "Viewer",
+            "V Cancel invite",
+            "Settings",
+            "Local only",
+            "--listen",
+        ] {
+            assert!(page.contains(text), "{text} missing\n{page}");
+        }
+        assert!(!page.contains("-id") && !page.contains('\u{202e}'));
+        d.listen = "192.0.2.42:8787".parse().unwrap();
+        assert!(screen(80, 24, &d).contains("LAN guests use HTTPS"));
+        v.browser = 1;
+        for (w, h) in [(32, 14), (46, 21), (66, 14), (80, 24)] {
+            let page = screen(w, h, &view(&state, &v));
+            for text in [
+                "Local admin",
+                "Drummer",
+                "Monitor bus 3",
+                "V Revoke session",
+            ] {
+                assert!(
+                    page.to_lowercase().contains(&text.to_lowercase()),
+                    "{text} missing\n{page}"
+                );
+            }
+        }
+        state.demo = true;
+        let mut d = view(&state, &v);
+        d.demo_token = Some("private-token");
+        d.hidden = true;
+        let demo = screen(80, 24, &d);
+        assert!(demo.contains("4 Sessions") && demo.contains("Demo guests"));
+        assert!(
+            !demo.contains("1234") && !demo.contains("private-token") && !demo.contains("P Admin")
+        );
     }
 
     #[test]
@@ -747,6 +911,7 @@ mod tests {
         assert!(
             !page.contains("dummy-token")
                 && !page.contains("1234 5678")
+                && !page.contains("4 Sessions")
                 && !page.contains("Open console")
         );
         assert!(
