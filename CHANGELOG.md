@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+See [GitHub Releases](https://github.com/arai-engineering/xr-mix/releases) for subsequent updates and downloads.
 
-## 0.1.0-rc.1
+## 0.1.0
 
 - Run the XR16 and XR16W browser console, terminal dashboard and MCP service from one executable on Apple Silicon macOS, Linux x86-64 or Windows x64.
 - Explore the simulated console with `xr-mix serve --demo --open`. The simulator sends no mixer traffic.

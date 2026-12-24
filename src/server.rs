@@ -272,6 +272,7 @@ async fn state(
     }
     let mut value = json!(snapshot);
     value["session"] = json!(user);
+    value["version"] = json!(crate::VERSION);
     Json(value)
 }
 

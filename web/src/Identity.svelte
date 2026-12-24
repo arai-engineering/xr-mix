@@ -11,7 +11,7 @@
   <div class="line">
     <UserRound size={16}/>
     <strong>{mixer.session.name}</strong>
-    <span>{roleNames[mixer.session.role]}</span>
+    {#if mixer.session.role!=='admin'}<span>{roleNames[mixer.session.role]}</span>{/if}
   </div>
   <div class="line">
     <button disabled={ui.locked} onclick={()=>ui.joining=true}>Enter a code</button>

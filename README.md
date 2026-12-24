@@ -12,7 +12,9 @@ Each build contains one executable with the browser console, fonts, terminal das
 - **Linux x86-64** · `xr-mix-linux-x86_64.tar.gz` (built on Ubuntu 24.04)
 - **Windows x64** · `xr-mix-windows-x86_64.zip`
 
-For a preview, sign in to GitHub and open the [CI run](https://github.com/arai-engineering/xr-mix/actions/workflows/ci.yml) for the pull request. Under **Artifacts**, download the matching platform ZIP and unzip it. For tagged builds, get the archive and its `.sha256` file from [Releases](https://github.com/arai-engineering/xr-mix/releases). The Mac build has no Developer ID signature or notarization.
+[Download the latest stable release](https://github.com/arai-engineering/xr-mix/releases/latest) and its matching `.sha256` file. Each successful merge build on `main` publishes a stable version. For a preview, sign in to GitHub and open the [CI run](https://github.com/arai-engineering/xr-mix/actions/workflows/ci.yml) for the pull request. Under **Artifacts**, download the matching platform ZIP and unzip it. Check the build in **Settings** or with `xr-mix --version`.
+
+The Mac build has no Developer ID signature or notarization.
 
 On macOS or Linux, open the directory containing both files. Verify the archive, extract it and start the simulator. Use `linux-x86_64` in place of `macos-arm64` for Linux.
 
@@ -183,7 +185,7 @@ The default service includes MCP over Streamable HTTP at `/mcp`. Use `serve --mc
 ## Development
 
 ```sh
-bun test scripts/release.test.ts
+bun test scripts/release.test.ts scripts/publish.test.ts
 bun scripts/release.ts check
 (cd web && bun install --frozen-lockfile && bun run check && bun run build)
 cargo fmt --all -- --check
@@ -194,7 +196,7 @@ cargo test --locked
 
 After changing the FX catalog, run `bun scripts/fx-types.ts` from the repository root and include the updated `src/fx-types.json`. The web check verifies that Rust and the console agree on every parameter type and choice count. The table also supports Rust-only builds.
 
-Pull requests, pushes to main and manual CI runs produce downloadable previews. After merge, an explicit `vX.Y.Z-rc.N` tag publishes a prerelease. A `vX.Y.Z` tag publishes a stable release. CI checks the version, [changelog](CHANGELOG.md), main history and three checksums. See the [release guide](docs/releases.md) to prepare and promote a version.
+Pull requests and manual runs produce previews. After each merge, CI tests the exact commit on `main`, verifies all three archives, then creates the tag and stable release automatically. See [the release guide](docs/releases.md) for version numbering, retries and verification.
 
 The tests use simulated mixers and loopback sockets. No hardware is required. The console uses Canvas, SVG and native controls with local fonts. Assets are embedded at compile time. Building without `web/dist` supports MCP-only mode.
 

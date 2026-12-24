@@ -192,7 +192,7 @@
     {:else}<small>No requests to review</small>{/each}
   </section>
 {:else}
-  <h1>Settings</h1>
+  <div class="row"><h1>Settings</h1><code>XR Mix {mixer.version}</code></div>
   <Identity/>
   {#if mixer.session.role==='admin'}<Sessions/>{/if}
   <div class="grid">

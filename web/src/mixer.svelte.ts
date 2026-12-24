@@ -9,6 +9,7 @@ export interface Session {
 }
 export const roleNames = {admin:'Admin',viewer:'Viewer',operator:'Operator',monitor:'Monitor'}
 interface MixerState {
+  version:string
   session: Session
   demo: boolean
   connected: boolean
@@ -29,7 +30,7 @@ interface MixerState {
 
 const blank = (): MixerState => ({
   session: {id:'', name:'', role:'viewer', bus:null},
-  demo: false, connected: false, armed: false, model: '', mixer_ip: null, firmware: '',
+  version:'', demo: false, connected: false, armed: false, model: '', mixer_ip: null, firmware: '',
   values: {}, fxIntegers: null, meters: {}, scenes: [], agents: [], viewers: [], activity: [], pending: []
 })
 

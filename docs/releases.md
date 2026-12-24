@@ -1,48 +1,37 @@
 # Releasing XR Mix
 
-Each [CI run](https://github.com/arai-engineering/xr-mix/actions/workflows/ci.yml) builds preview archives for macOS arm64, Linux x86-64 and Windows x64. Pull requests, pushes to `main` and manual runs leave them under **Artifacts**. Only a new version tag pushed to a commit in `main` history can publish a [GitHub Release](https://github.com/arai-engineering/xr-mix/releases).
+Merge a reviewed PR into `main` to publish a stable release. The [CI workflow](../.github/workflows/ci.yml) runs on pushes to `main`, including direct pushes. Keep branch protection enabled so changes go through PR review. The workflow creates the version tag itself and never commits back to the branch.
 
-| Stage | Example | Result |
+| Event | Example executable version | Distribution |
 | --- | --- | --- |
-| Preview | Pull request | Downloadable per-platform Actions artifacts |
-| Release candidate | `v0.2.0-rc.1` | GitHub prerelease, excluded from Latest |
-| Stable | `v0.2.0` | Regular GitHub Release |
+| Pull request or manual workflow run | `0.1.0-preview.43.1` | Downloadable CI artifacts |
+| First merge in the 0.1 series | `0.1.0` | Stable GitHub Release tagged `v0.1.0` |
+| Next merge | `0.1.1` | Stable GitHub Release tagged `v0.1.1` |
 
-Use semantic versions. During 0.x, choose a minor bump for new capabilities or incompatible changes and a patch bump for compatible fixes. Call out any changes to scenes, profiles, credentials or mixer behavior in the notes. Candidate numbers start at 1.
+## What CI checks
 
-The first candidate is prepared as `0.1.0-rc.1`. After its PR merges, use the publishing steps below with `v0.1.0-rc.1`. To promote that candidate after testing, prepare `0.1.0` on a new branch. The examples below use the following minor release.
+The workflow checks version metadata, project locks, dependency audits, Rust and browser tests. Native runners build the macOS, Linux and Windows executables. Each build starts the simulator without the checkout and verifies the version, API and every embedded web file.
 
-## Prepare a candidate
+Only the publish job has write permission. It checks the main branch ancestry, exact commit and archive checksums before publishing the three archives and matching SHA-256 files. The initial release uses the [changelog](../CHANGELOG.md). Later release notes use GitHub's generated summary, so use descriptive PR titles and call out any setup or migration steps.
 
-1. On a new branch from up-to-date `main`, add user-facing changes under **Unreleased** in the [changelog](../CHANGELOG.md). Include limitations and any migration steps.
-2. Run the following in the project root, substituting the intended version.
+## Version numbers
+
+The [series file](../.github/release-series) contains `major.minor`. The first main commit that introduces or changes it is patch zero. The patch number counts subsequent commits on the first-parent history of `main`. Retrying a job for the same commit gives the same version. A failed build can leave a gap. Use merge commits or squash merges for one patch per PR. A push containing several first-parent commits releases the final commit of the push.
+
+For a new minor or major series, change the series file and set the versions in `Cargo.toml`, `Cargo.lock` and `web/package.json` to the new series with patch zero. Keep the marker unchanged on ordinary PRs. Local builds use the package version by default.
+
+## Verify or recover
+
+From a full checkout of the exact main commit, run these commands to reproduce the version and build on macOS or Linux.
 
 ```sh
-bun scripts/release.ts prepare 0.2.0-rc.1
-bun scripts/release.ts check v0.2.0-rc.1
-bun test scripts/release.test.ts
+bun test scripts/release.test.ts scripts/publish.test.ts
+bun scripts/release.ts check
+export XR_MIX_BUILD_VERSION="$(bun scripts/release.ts version)"
 bun scripts/build.ts
+./target/release/xr-mix --version
 ```
 
-3. Review the diff. The preparation command updates the version in `Cargo.toml`, the local package in `Cargo.lock`, and `web/package.json`. Bun records dependencies in `web/bun.lock` and omits the root version. A version bump alone leaves that lock unchanged. Preparation moves pending notes into a version section. The check command prints the selected notes when given a tag.
-4. Run the [development checks](../README.md#development). Commit the version changes and notes together and open a pull request, for example `chore(release): prepare 0.2.0-rc.1`. Review the CI artifacts and merge after the checks pass.
+Check the published archive using the [download instructions](../README.md#download-and-try-xr-mix). Confirm the version in Settings and try the simulator before connecting hardware.
 
-## Publish from the merged commit
-
-Fetch the latest `main` and tags. Select the reviewed merge commit, confirm it is on `origin/main`, and run the version check again from that commit. Create and push a signed tag only when ready to publish. For example, with the reviewed commit checked out and your signing agent configured, run
-
-```sh
-tag=v0.2.0-rc.1
-git merge-base --is-ancestor HEAD origin/main &&
-  bun scripts/release.ts check "$tag" &&
-  git tag -s "$tag" -m "XR Mix $tag" HEAD &&
-  git push origin "refs/tags/$tag"
-```
-
-Tag only a prepared commit with an empty **Unreleased** section. CI reruns the tests, dependency audits and standalone builds. It checks the tag and each executable’s version against the manifests, verifies ancestry and all three SHA-256 files, then publishes each archive and its checksum. See [download instructions](../README.md#download-and-try-xr-mix) for how to verify each release. Test `xr-mix --version` and `xr-mix serve --demo --open` from the extracted download before connecting a mixer.
-
-## Promote or revise
-
-For fixes, add notes under **Unreleased** and prepare the next candidate, for example `0.2.0-rc.2`. For stable, prepare `0.2.0` after reviewing the candidate. Both carry forward notes within the same version series. Edit the new section into a coherent summary. Repeat the review, merge and tag steps with the exact new version. Stable builds include their own version string and go through the same checks.
-
-If CI fails, inspect the failing job before retrying. Check for an existing draft if publishing failed midway. Keep published tags and assets intact. Deliver corrections under a new version.
+After a transient failure, rerun the failed jobs in the original main workflow. Manual workflow dispatch creates a preview. An existing tag pointing elsewhere or an incomplete release needs maintainer review. Never move a published tag. Deliver corrections by merging a new PR.

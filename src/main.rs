@@ -130,8 +130,15 @@ async fn test_app() -> App {
     app
 }
 
+// CI supplies the exact version for this merge or preview. Source builds
+// without a CI stamp use the package version for this release series.
+const VERSION: &str = match option_env!("XR_MIX_BUILD_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version = VERSION, about)]
 struct Cli {
     /// Private credentials, sessions and scenes. Use a distinct directory per mixer.
     #[arg(long, env = "XR_MIX_HOME", global = true)]
