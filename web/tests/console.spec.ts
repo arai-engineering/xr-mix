@@ -114,23 +114,32 @@ test('EQ, analyzer, rack, routing and recording',async({page},info)=>{
 })
 
 test('Phone layout · channel tabs follow the strip and changing dB values leave the meter stable',async({page})=>{
-  let updateLevel!:(level:number)=>void
-  await page.routeWebSocket('**/ws',ws=>{
-    updateLevel=level=>ws.send(JSON.stringify({values:{'/ch/01/mix/fader':level}}))
-    updateLevel(0)
-  })
+  // Use the simulator's live stream. A silent mock can time out and reconnect
+  // during font loading on slower WebKit runners, resetting the fader.
+  const state=await (await page.request.get('/api/state')).json()
+  expect(state.demo).toBe(true)
+  const path='/ch/01/mix/fader'
+  async function updateLevel(value:number) {
+    const response=await page.request.post('/api/command',{data:{action:'set',confirm:true,changes:[{path,value}]}})
+    expect(response.ok()).toBe(true)
+  }
   await start(page)
   await button(page,'EQ for Kick').click()
   const reading=page.locator('.mini-strip code')
   const widths=()=>page.locator('.mini-strip .led, .mini-strip code').evaluateAll(
     nodes=>nodes.map(el=>el.getBoundingClientRect().width)
   )
-  await expect(reading).toHaveText('−∞ dB')
-  await page.evaluate(()=>document.fonts.ready)
-  const initial=await widths()
-  updateLevel(1)
-  await expect(reading).toHaveText('+10.0 dB')
-  expect(await widths()).toEqual(initial)
+  try {
+    await updateLevel(0)
+    await expect(reading).toHaveText('−∞ dB')
+    await page.evaluate(()=>document.fonts.ready)
+    const initial=await widths()
+    await updateLevel(1)
+    await expect(reading).toHaveText('+10.0 dB')
+    expect(await widths()).toEqual(initial)
+  } finally {
+    await updateLevel(state.values[path])
+  }
 
   const tabs=page.getByRole('tablist',{name:'Channel sections'})
   await expect(tabs.getByRole('tab')).toHaveText(['Config','Gate','EQ','Comp','Sends'])
