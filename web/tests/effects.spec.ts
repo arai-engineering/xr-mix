@@ -47,7 +47,7 @@ test('Phone layout · all four algorithm menus group choices without changing mi
   }
 })
 
-test('The rack implements the 31 faceplates and bank modes in the design guide',()=>{
+test('The rack implements all 31 faceplates with the expected bank modes',()=>{
   const matrix = {
     'reverb-studio':[0,1,2,3,4,8,9], 'reverb-compact':[5,21,22,23], 'reverb-vintage':[6], 'reverb-room':[7],
     'delay-twin':[10], 'delay-multitap':[11], 'delay-rhythm':[12,24,25], 'delay-modulation':[26],

@@ -2,6 +2,8 @@
 
 A local web console and MCP server for Behringer X AIR XR16 and XR16W mixers. One Rust process connects to the mixer over OSC/UDP, serves the embedded Svelte console and shares current state with authorized agents.
 
+[Explore the console with screenshots](https://xr-mixer.arai.engineering/) · [Browse the FX catalog](https://xr-mixer.arai.engineering/catalog.html) · [Look up algorithms by device](https://xr-mixer.arai.engineering/devices.html)
+
 ![Demo console with eight channel strips and the master bus](docs/console.png)
 
 ## Download and try XR Mix
@@ -197,6 +199,21 @@ cargo test --locked
 After changing the FX catalog, run `bun scripts/fx-types.ts` from the repository root and include the updated `src/fx-types.json`. The web check verifies that Rust and the console agree on every parameter type and choice count. The table also supports Rust-only builds.
 
 Pull requests and manual runs produce previews. After each merge, CI tests the exact commit on `main`, verifies all three archives, then creates the tag and stable release automatically. See [the release guide](docs/releases.md) for version numbering, retries and verification.
+
+### Screenshot manual
+
+The [Documentation workflow](.github/workflows/docs.yml) builds and checks the static site on pull requests. GitHub Actions deploys the Pages artifact on pushes to `main` and manual runs on `main`. Only the deploy job has Pages write access. The repository uses **Settings → Pages → Source → GitHub Actions**.
+
+To reproduce the build from the repository root, run the following commands. The capture script starts a private, temporary simulator and uses example data for sessions, scenes and soundcheck. It never attaches to a running mixer.
+
+```sh
+(cd web && bun install --frozen-lockfile && bun run build && bun x playwright install chromium)
+cargo build --locked
+bun scripts/docs.ts
+bun scripts/docs-check.ts
+```
+
+Open [the local manual](http://127.0.0.1:8790/xr-mix/). The output in `target/docs-site/` includes the HTML, fonts, notices and screenshots. Edit [tour text](scripts/docs-tour.ts), [FX equipment references](scripts/docs-references.ts) or [site templates](docs/site/) and run `bun scripts/docs.ts --reuse-screens` to preview copy and layout changes. Always regenerate the screenshots after console changes. The terminal image comes from [the existing demo dashboard](docs/terminal.png).
 
 The tests use simulated mixers and loopback sockets. No hardware is required. The console uses Canvas, SVG and native controls with local fonts. Assets are embedded at compile time. Building without `web/dist` supports MCP-only mode.
 

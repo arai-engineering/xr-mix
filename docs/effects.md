@@ -1,5 +1,7 @@
 # Effects rack
 
+The [illustrated catalog](https://xr-mixer.arai.engineering/catalog.html) has a screenshot, algorithm ID and complete control list for every effect. Use the [device index](https://xr-mixer.arai.engineering/devices.html) to find algorithms by their equipment references.
+
 Open **Effects** and select one of the four slots by name. Selecting a slot only changes the view. Each slot’s arrow opens the same list of algorithms grouped by category. Look under **Vintage** for the EQP, PQ5 and Fair, Leisure and Ultimo compressors. **Changing the algorithm resets that slot.** Use the simulator to explore the choices.
 
 ![Dual Fair Compressor in the simulator with separate controls for channels A and B](effects.png)
@@ -35,4 +37,4 @@ Parameter mappings use the [XR parameter reference](https://www.scribd.com/docum
 
 The faceplates, dial scales, switches and phase diagram are original XR Mix CSS and SVG under the [MIT license](../LICENSE). The screenshots show the XR Mix simulator, which exercises the controls without processing audio. The console uses [Inter](../web/public/licenses/Inter.txt) and [IBM Plex Mono](../web/public/licenses/IBM-Plex-Mono.txt) under the SIL Open Font License, with [Lucide icons and notices](../web/public/licenses/Lucide.txt).
 
-XR Mix is an independent mixer controller. The manufacturers mentioned in the [design guide](xr-mix-fx-design-guide.md) have no affiliation with XR Mix and do not endorse it. Some equipment references are functional analogues. The mixer performs the audio processing.
+XR Mix is an independent mixer controller. The manufacturers mentioned in the device index have no affiliation with XR Mix and do not endorse it. The index distinguishes documented inspirations from comparisons based on similar controls. The mixer performs the audio processing.
