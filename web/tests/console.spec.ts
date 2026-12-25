@@ -88,7 +88,10 @@ test('EQ, analyzer, rack, routing and recording',async({page},info)=>{
   await page.mouse.move(box.x+38,box.y+28)
   await page.mouse.up()
   await expect(node).not.toHaveAttribute('title',original!)
-  for(const name of ['Comp','Gate','Config','Sends']) await button(page,name).first().click()
+  for(const name of ['Comp','Gate','Config','Sends']) {
+    await page.getByRole('tab',{name,exact:true}).click()
+    await expect(page.getByRole('tabpanel',{name,exact:true})).toBeVisible()
+  }
   await button(page,'Analyzer').click()
   await expect(page.getByText('100 bands',{exact:false})).toBeVisible()
   await button(page,'Freeze').click()
@@ -108,6 +111,42 @@ test('EQ, analyzer, rack, routing and recording',async({page},info)=>{
   await button(page,'Settings').click()
   await expect(page.getByText(/parameters ·/)).toBeVisible()
   expect(errors).toEqual([])
+})
+
+test('Phone layout · channel tabs follow the strip and changing dB values leave the meter stable',async({page})=>{
+  let updateLevel!:(level:number)=>void
+  await page.routeWebSocket('**/ws',ws=>{
+    updateLevel=level=>ws.send(JSON.stringify({values:{'/ch/01/mix/fader':level}}))
+    updateLevel(0)
+  })
+  await start(page)
+  await button(page,'EQ for Kick').click()
+  const reading=page.locator('.mini-strip code')
+  const widths=()=>page.locator('.mini-strip .led, .mini-strip code').evaluateAll(
+    nodes=>nodes.map(el=>el.getBoundingClientRect().width)
+  )
+  await expect(reading).toHaveText('−∞ dB')
+  await page.evaluate(()=>document.fonts.ready)
+  const initial=await widths()
+  updateLevel(1)
+  await expect(reading).toHaveText('+10.0 dB')
+  expect(await widths()).toEqual(initial)
+
+  const tabs=page.getByRole('tablist',{name:'Channel sections'})
+  await expect(tabs.getByRole('tab')).toHaveText(['Config','Gate','EQ','Comp','Sends'])
+  const selected=tabs.getByRole('tab',{selected:true})
+  await expect(selected).toHaveText('EQ')
+  for(const [key,name] of [['ArrowLeft','Gate'],['Home','Config'],['ArrowLeft','Sends'],['ArrowRight','Config'],['End','Sends']]) {
+    await selected.press(key)
+    await expect(selected).toBeFocused()
+    await expect(page.getByRole('tabpanel',{name,exact:true})).toBeVisible()
+  }
+  await page.getByLabel('Selected strip').selectOption('/bus/1')
+  await expect(tabs.getByRole('tab')).toHaveText(['Config','EQ','Comp'])
+  await expect(selected).toHaveText('Config')
+  await page.getByLabel('Selected strip').selectOption('/dca/1')
+  await expect(tabs.getByRole('tab')).toHaveText(['Config'])
+  expect(await page.locator('.workspace').evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true)
 })
 
 test('Scene diff and recall',async({page})=>{

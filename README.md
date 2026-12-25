@@ -124,7 +124,7 @@ The server checks the model, subscribes to changes, reads current settings and r
 ### Console
 
 - **Mixer** has input banks, DCA and mute groups, buses, FX sends and returns, USB playback and custom layers. Click a fader reading for numeric dB entry. Drag vertically, use arrow keys or hold Shift for fine adjustment. Tapping the track does not jump to a new level.
-- **Channel** has gain, low cut, polarity, stereo links, sends, gate and dynamics, draggable EQ nodes and inserts. Confirm guarded edits. Check connected equipment before enabling phantom power.
+- **Channel** shows the processing tabs available for the selected strip. Use Left and Right on the tab bar to move between Config, Gate, EQ, Comp and Sends. Config includes gain, low cut, polarity, stereo links and inserts. Check connected equipment before enabling phantom power.
 - **Analyzer** shows the mixer's shared 100-band RTA and a rolling waterfall. Selecting a source affects other controllers. EQ response plots are estimates.
 - **Routing → Studio** builds a stereo send from multiple instruments or returns and offers a [15-second input soundcheck](docs/studio.md#check-input-levels) for weak signals, clipping and uneven stereo pairs. The bus mute and master level remain unchanged. Review [external return protection](docs/studio.md) before connecting a sampler or external effects.
 - **[Effects](docs/effects.md)** covers all 61 algorithms in the selector. Choose a slot to edit its controls, sends, returns and insert routing. Select a numeric readout for precise entry. Controls depend on the mixer’s reported parameters and firmware.
@@ -172,7 +172,7 @@ If LAN access fails, check [macOS Firewall settings](https://support.apple.com/e
 | Operator | Mix, change routing, manage scenes and control USB transport. |
 | Admin | All operator controls plus browser sessions and MCP supervision. Issued only on the host. |
 
-The server enforces each role. A monitor bus that becomes stereo linked stops accepting monitor edits. All browsers share one physical mix. Each tab has its own view and local lock.
+The server enforces each role. Monitor invitations require a confirmed unlinked bus, including when an admin creates them. Settings lists unavailable pairs by name and shows whether they are stereo linked or their link status is unknown. A monitor bus that becomes stereo linked stops accepting monitor edits. All browsers share one physical mix. Each tab has its own view and local lock.
 
 Codes last five minutes. Each failed guest code guess counts against all outstanding guest invitations, which close after eight misses. Stay on the issuing Settings page to show its QR again. If you lose a code, cancel that invitation and create another. Accepted sessions last up to 30 days, including across live server restarts.
 

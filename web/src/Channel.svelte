@@ -37,6 +37,18 @@
     if(!options.includes(mode)) ui.detail='Config'
     band=1
   }
+  function navigateTabs(event:KeyboardEvent, current:number) {
+    const last=options.length-1
+    const next={
+      Home:0, End:last,
+      ArrowLeft:current===0?last:current-1,
+      ArrowRight:current===last?0:current+1
+    }[event.key]
+    if(next===undefined) return
+    event.preventDefault()
+    ui.detail=options[next]
+    document.getElementById('channel-tab-'+ui.detail)?.focus()
+  }
   function curve(input:number) {
     const range=3+number(proc+'range')*57
     if (gate) {
@@ -48,8 +60,8 @@
   }
 </script>
 
-<div class="row">
-  <div class="line">
+<div class="row channel-header">
+  <div class="strip-picker">
     <button class="icon" aria-label="Back to mixer" onclick={()=>ui.page='Mixer'}><ArrowLeft size={17}/></button>
     <select aria-label="Selected strip" value={id} onchange={e=>move(e.currentTarget.value)}>
       {#each strips as strip}<option value={strip}>{label(strip)} · {name(strip)}</option>{/each}
@@ -57,22 +69,34 @@
     <button class="icon" aria-label="Previous strip" onclick={()=>move(strips[(index+strips.length-1)%strips.length])}><ChevronLeft size={18}/></button>
     <button class="icon" aria-label="Next strip" onclick={()=>move(strips[(index+1)%strips.length])}><ChevronRight size={18}/></button>
   </div>
-  <div class="line">
-    {#each options as tab}
-      <button class={[{ enabled: mode===tab }]} onclick={()=>ui.detail=tab}>{tab}</button>
-    {/each}
-  </div>
-</div>
-
-{#key id}
   <div class="line mini-strip">
     <small>{label(id)}</small><h2>{name(id)}</h2>
     <div class="led"><i style:width={clamp(1+(levels(id)[0]??-90)/60)*100+'%'}></i></div>
     <code>{signed(db(number(mixPath(id,0,'fader'))))} dB</code>
-    {#if !dcas.includes(id)}<Param path={soloPath(id)} label="Solo"/>{/if}
-    <Param path={mixPath(id,0,'on')} label="Channel on"/>
+    <div class="line actions">
+      {#if !dcas.includes(id)}<Param path={soloPath(id)} label="Solo"/>{/if}
+      <Param path={mixPath(id,0,'on')} label="Channel on"/>
+    </div>
   </div>
+</div>
 
+<div role="tablist" aria-label="Channel sections">
+  {#each options as tab,i}
+    <button role="tab" id={'channel-tab-'+tab} aria-controls={'channel-panel-'+tab}
+      aria-selected={mode===tab} tabindex={mode===tab?0:-1}
+      onclick={()=>ui.detail=tab} onkeydown={e=>navigateTabs(e,i)}>{tab}</button>
+  {/each}
+</div>
+
+{#key id}
+  {#each options as tab}
+    <div role="tabpanel" id={'channel-panel-'+tab} aria-labelledby={'channel-tab-'+tab} hidden={mode!==tab}>
+      {#if mode===tab}{@render detail()}{/if}
+    </div>
+  {/each}
+{/key}
+
+{#snippet detail()}
   {#if mode==='Config'}
     {const ch = $derived(Number(id.split('/').pop()))}
     {const one = $derived(ch%2?ch:ch-1)}
@@ -258,10 +282,23 @@
       {/each}
     </div>
   {/if}
-{/key}
+{/snippet}
 
 <style>
-  .mini-strip{border-radius:8px;padding:8px 13px;background:#1e242b}
+  .channel-header{flex:none}
+  .strip-picker{display:flex;align-items:center;gap:8px;flex:0 1 320px;min-width:0}
+  .strip-picker select{flex:1}
+  .mini-strip{flex:1 1 470px;border-radius:8px;padding:8px 13px;background:#1e242b}
+  .mini-strip code{flex:0 0 9ch;white-space:nowrap;text-align:right}
+  .actions{margin-left:auto}
+  [role=tablist]{display:flex;flex:none;border-bottom:1px solid var(--line)}
+  [role=tab]{min-height:44px;background:transparent;border:none;border-radius:0;color:#b8c2ce;padding:0 22px;font-size:13px}
+  [role=tab][aria-selected=true]{color:var(--cyan);box-shadow:inset 0 -3px var(--cyan);background:linear-gradient(transparent,#50d9c411)}
+  [role=tab]:focus-visible{outline-offset:-3px}
+  @media(max-width:600px){
+    .strip-picker{flex-grow:1}
+    [role=tab]{flex:1;padding:0 3px}
+  }
   .led{flex:1;background:#0c1012;height:6px;min-width:35px;mask:repeating-linear-gradient(90deg,black 0 4px,transparent 4px 5px)}
   .led i{display:block;height:100%;background:#56e7ae}
   .swatch{min-height:26px;width:26px;border-radius:6px}
