@@ -1,7 +1,7 @@
 import {expect, test, type Page} from '@playwright/test'
 import {effects} from '../src/effects'
 import {designs} from '../src/fxDesign'
-import {display, normalized, physical} from '../src/fxDisplay'
+import {display, finishes, normalized, physical} from '../src/fxDisplay'
 
 const button = (page:Page,name:string) => page.getByRole('button',{name,exact:true})
 const controls='input[type=range],select,button[aria-pressed]'
@@ -19,6 +19,33 @@ async function open(page:Page,first=2) {
 async function value(page:Page,path:string) {
   return (await (await page.request.get('/api/state')).json()).values[path]
 }
+
+test('Phone layout · all four algorithm menus group choices without changing mixer IDs',async({page})=>{
+  await open(page)
+  const menus=page.getByLabel('Algorithm',{exact:true})
+  await expect(menus).toHaveCount(4)
+  for(const [i,initial] of [2,10,43,38].entries()) {
+    const menu=menus.nth(i)
+    const grouped=await menu.evaluate((el:HTMLSelectElement)=>({
+      labels:Array.from(el.querySelectorAll('optgroup'),g=>g.label),
+      options:Array.from(el.options,o=>({
+        id:Number(o.value),name:o.label,group:o.closest('optgroup')?.label
+      })).sort((a,b)=>a.id-b.id)
+    }))
+    expect(grouped.labels).toEqual(Object.values(finishes).map(f=>f.label))
+    expect(grouped.options).toEqual(effects.map((fx,id)=>({id,name:fx.name,group:finishes[fx.family].label})))
+    await expect(menu).toHaveValue(String(initial))
+    const path='/fx/'+(i+1)+'/type'
+    page.once('dialog',d=>d.dismiss())
+    await menu.selectOption({label:'Sub Octaver'})
+    await expect(menu).toHaveValue(String(initial))
+    expect(await value(page,path)).toBe(initial)
+    page.once('dialog',d=>d.accept())
+    await menu.selectOption({label:'Sub Octaver'})
+    await expect(menu).toHaveValue('20')
+    await expect.poll(()=>value(page,path)).toBe(20)
+  }
+})
 
 test('The rack implements the 31 faceplates and bank modes in the design guide',()=>{
   const matrix = {

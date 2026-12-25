@@ -7,6 +7,12 @@
   import { effects } from './effects'
   import { finishes } from './fxDisplay'
 
+  // Menu order is visual. Keep the original /fx/N/type value on every option.
+  const categories = Object.entries(finishes).map(([family,{label}])=>({
+    label,
+    algorithms:effects.flatMap((fx,id)=>fx.family===family?[{id,name:fx.name}]:[])
+  }))
+
   let slot = $state(1)
   const algorithm = (n:number) => number('/fx/'+n+'/type',-1)
   const type = $derived(algorithm(slot))
@@ -76,7 +82,11 @@
           <ChevronDown size={16}/>
           <select aria-label="Algorithm" title={'Change FX '+n+' algorithm'} value={algorithm(n)}
             disabled={!fx || !writable()} onchange={e=>choose(n,e.currentTarget)}>
-            {#each effects as item,i}<option value={i}>{item.name}</option>{/each}
+            {#each categories as category}
+              <optgroup label={category.label}>
+                {#each category.algorithms as item}<option value={item.id}>{item.name}</option>{/each}
+              </optgroup>
+            {/each}
           </select>
         </div>
       </div>

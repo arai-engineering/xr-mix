@@ -1,6 +1,6 @@
 # Effects rack
 
-Open **Effects** and select one of the four slots by name. Selecting a slot only changes the view. Its arrow opens the algorithm list. **Changing the algorithm resets that slot.** Use the simulator to explore the choices.
+Open **Effects** and select one of the four slots by name. Selecting a slot only changes the view. Each slot’s arrow opens the same list of algorithms grouped by category. Look under **Vintage** for the EQP, PQ5 and Fair, Leisure and Ultimo compressors. **Changing the algorithm resets that slot.** Use the simulator to explore the choices.
 
 ![Dual Fair Compressor in the simulator with separate controls for channels A and B](effects.png)
 
