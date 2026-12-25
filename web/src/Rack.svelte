@@ -118,7 +118,7 @@
   .slot i{width:7px;height:7px;border-radius:50%;border:1px solid currentColor}
   .selected i{background:currentColor;box-shadow:0 0 7px currentColor}
   .slot b{font-size:14px;letter-spacing:-.25px;font-weight:600;white-space:normal;overflow-wrap:anywhere}
-  .pick{display:grid;place-items:center;position:relative;overflow:hidden;width:38px;border-left:1px solid #ffffff12;color:#b8c2c9}
+  .pick{display:grid;place-items:center;position:relative;overflow:hidden;width:44px;flex:none;border-left:1px solid #ffffff12;color:#b8c2c9}
   .pick:focus-within{outline:2px solid var(--cyan)}
   .pick select{position:absolute;inset:0;opacity:0;width:100%;height:100%;cursor:pointer;padding:0}
   .pick:has(:disabled){opacity:.42}
