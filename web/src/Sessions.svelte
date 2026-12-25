@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { Copy, QrCode, UserPlus, Users, X } from '@lucide/svelte'
-  import { api, mixer, name, notify, pad, roleNames, seq, standaloneBus, ui, type Session } from './mixer.svelte'
+  import { api, busLink, mixer, name, notify, pad, roleNames, seq, standaloneBus, ui, type Session } from './mixer.svelte'
 
   interface Entry extends Session { expires:number, pending:boolean, online:boolean }
   interface List { sessions:Entry[], url:string, lan:boolean }
@@ -20,7 +20,12 @@
   let selected = $state('')
   const active = $derived(invitations[selected])
   const remaining = $derived(active ? Math.max(0,active.expires-now) : 0)
-  const choices = $derived(seq(6).filter(standaloneBus))
+  const connected = $derived(ui.online && (mixer.connected || mixer.demo))
+  const choices = $derived(connected ? seq(6).filter(standaloneBus) : [])
+  const unavailable = $derived([1,3,5].filter(n=>!standaloneBus(n)))
+  const allLinked = $derived(unavailable.length===3 && unavailable.every(n=>busLink(n)===1))
+  // Don't silently restore a previous choice if a pair is linked and later split.
+  $effect(()=>{if (bus && !choices.includes(bus)) bus=0})
   const disabled = $derived(!ui.online || ui.locked || busy)
   const valid = $derived(guest.trim() && (role!=='monitor' || choices.includes(bus)))
   let revision = 0
@@ -103,20 +108,33 @@
       </label>
       {#if role==='monitor'}
         <label>Monitor bus
-          <select bind:value={bus} disabled={disabled || !choices.length}>
-            <option value={0}>Choose bus</option>
+          <select bind:value={bus} disabled={disabled || !choices.length} aria-describedby="monitor-help">
+            <option value={0}>{choices.length?'Choose bus':'Unavailable'}</option>
             {#each choices as n}<option value={n}>{n} · {name('/bus/'+n)}</option>{/each}
           </select>
         </label>
       {/if}
       <button class="primary" disabled={disabled || !valid}><UserPlus size={15}/>Create invitation</button>
     </form>
-    <small>
+    <small id="monitor-help" role="status">
       {#if role==='viewer'}View the console and meters without making changes.
       {:else if role==='operator'}Control the mix, routing, scenes and USB recorder. Only admins manage sessions and agents.
-      {:else if !choices.length}No unlinked bus is available. Check the connection and stereo links.
+      {:else if !connected}Waiting for the mixer connection to check bus links.
+      {:else if allLinked}<strong>All six buses are stereo-linked.</strong> Monitor access requires one unlinked bus.
+      {:else if !choices.length}Monitor access requires one unlinked bus. Waiting for the mixer to report the remaining links.
       {:else}Adjust input sends to one unlinked bus. Main LR, bus masters and returns stay off limits.{/if}
     </small>
+    {#if role==='monitor' && connected && unavailable.length}
+      <div class="pairs" role="group" aria-label="Unavailable monitor buses">
+        {#each unavailable as first}
+          <div>
+            <span>Buses {first}–{first+1}</span>
+            <b>{name('/bus/'+first)} / {name('/bus/'+(first+1))}</b>
+            <small>{busLink(first)===1?'Stereo linked':'Link status unknown'}</small>
+          </div>
+        {/each}
+      </div>
+    {/if}
     {#if error}<p role="alert">{error}</p>{/if}
     {#if active && remaining && !ui.locked}
       <div class="invite">
@@ -176,6 +194,10 @@
   input,select{width:100%;color:#e4e9ef}
   button.primary{min-height:36px}
   form+small{margin-top:-6px;line-height:1.55}
+  .pairs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:8px}
+  .pairs>div{display:grid;gap:4px;padding:10px 12px;border-radius:5px;background:#12161a;font-size:12px}
+  .pairs span{color:var(--subtle)}
+  .pairs b{font-weight:600;overflow-wrap:anywhere}
   .online,.line strong{color:var(--cyan)}
   .invite{display:flex;align-items:center;gap:18px;position:relative;background:#10181a;border-radius:8px;padding:14px;border:1px solid #315956}
   svg[role=img]{width:168px;max-width:100%;height:auto;border-radius:4px}

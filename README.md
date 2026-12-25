@@ -2,6 +2,8 @@
 
 A local web console and MCP server for Behringer X AIR XR16 and XR16W mixers. One Rust process connects to the mixer over OSC/UDP, serves the embedded Svelte console and shares current state with authorized agents.
 
+[Explore the console with screenshots](https://xr-mixer.arai.engineering/) · [Browse the FX catalog](https://xr-mixer.arai.engineering/catalog.html) · [Look up algorithms by device](https://xr-mixer.arai.engineering/devices.html)
+
 ![Demo console with eight channel strips and the master bus](docs/console.png)
 
 ## Download and try XR Mix
@@ -124,7 +126,7 @@ The server checks the model, subscribes to changes, reads current settings and r
 ### Console
 
 - **Mixer** has input banks, DCA and mute groups, buses, FX sends and returns, USB playback and custom layers. Click a fader reading for numeric dB entry. Drag vertically, use arrow keys or hold Shift for fine adjustment. Tapping the track does not jump to a new level.
-- **Channel** has gain, low cut, polarity, stereo links, sends, gate and dynamics, draggable EQ nodes and inserts. Confirm guarded edits. Check connected equipment before enabling phantom power.
+- **Channel** shows the processing tabs available for the selected strip. Use Left and Right on the tab bar to move between Config, Gate, EQ, Comp and Sends. Config includes gain, low cut, polarity, stereo links and inserts. Check connected equipment before enabling phantom power.
 - **Analyzer** shows the mixer's shared 100-band RTA and a rolling waterfall. Selecting a source affects other controllers. EQ response plots are estimates.
 - **Routing → Studio** builds a stereo send from multiple instruments or returns and offers a [15-second input soundcheck](docs/studio.md#check-input-levels) for weak signals, clipping and uneven stereo pairs. The bus mute and master level remain unchanged. Review [external return protection](docs/studio.md) before connecting a sampler or external effects.
 - **[Effects](docs/effects.md)** covers all 61 algorithms in the selector. Choose a slot to edit its controls, sends, returns and insert routing. Select a numeric readout for precise entry. Controls depend on the mixer’s reported parameters and firmware.
@@ -172,7 +174,7 @@ If LAN access fails, check [macOS Firewall settings](https://support.apple.com/e
 | Operator | Mix, change routing, manage scenes and control USB transport. |
 | Admin | All operator controls plus browser sessions and MCP supervision. Issued only on the host. |
 
-The server enforces each role. A monitor bus that becomes stereo linked stops accepting monitor edits. All browsers share one physical mix. Each tab has its own view and local lock.
+The server enforces each role. Monitor invitations require a confirmed unlinked bus, including when an admin creates them. Settings lists unavailable pairs by name and shows whether they are stereo linked or their link status is unknown. A monitor bus that becomes stereo linked stops accepting monitor edits. All browsers share one physical mix. Each tab has its own view and local lock.
 
 Codes last five minutes. Each failed guest code guess counts against all outstanding guest invitations, which close after eight misses. Stay on the issuing Settings page to show its QR again. If you lose a code, cancel that invitation and create another. Accepted sessions last up to 30 days, including across live server restarts.
 
@@ -197,6 +199,21 @@ cargo test --locked
 After changing the FX catalog, run `bun scripts/fx-types.ts` from the repository root and include the updated `src/fx-types.json`. The web check verifies that Rust and the console agree on every parameter type and choice count. The table also supports Rust-only builds.
 
 Pull requests and manual runs produce previews. After each merge, CI tests the exact commit on `main`, verifies all three archives, then creates the tag and stable release automatically. See [the release guide](docs/releases.md) for version numbering, retries and verification.
+
+### Screenshot manual
+
+The [Documentation workflow](.github/workflows/docs.yml) builds and checks the static site on pull requests. GitHub Actions deploys the Pages artifact on pushes to `main` and manual runs on `main`. Only the deploy job has Pages write access. The repository uses **Settings → Pages → Source → GitHub Actions**.
+
+To reproduce the build from the repository root, run the following commands. The capture script starts a private, temporary simulator and uses example data for sessions, scenes and soundcheck. It never attaches to a running mixer.
+
+```sh
+(cd web && bun install --frozen-lockfile && bun run build && bun x playwright install chromium)
+cargo build --locked
+bun scripts/docs.ts
+bun scripts/docs-check.ts
+```
+
+Open [the local manual](http://127.0.0.1:8790/xr-mix/). The output in `target/docs-site/` includes the HTML, fonts, notices and screenshots. Edit [tour text](scripts/docs-tour.ts), [FX equipment references](scripts/docs-references.ts) or [site templates](docs/site/) and run `bun scripts/docs.ts --reuse-screens` to preview copy and layout changes. Always regenerate the screenshots after console changes. The terminal image comes from [the existing demo dashboard](docs/terminal.png).
 
 The tests use simulated mixers and loopback sockets. No hardware is required. The console uses Canvas, SVG and native controls with local fonts. Assets are embedded at compile time. Building without `web/dist` supports MCP-only mode.
 

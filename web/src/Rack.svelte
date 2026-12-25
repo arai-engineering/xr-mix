@@ -7,6 +7,12 @@
   import { effects } from './effects'
   import { finishes } from './fxDisplay'
 
+  // Menu order is visual. Keep the original /fx/N/type value on every option.
+  const categories = Object.entries(finishes).map(([family,{label}])=>({
+    label,
+    algorithms:effects.flatMap((fx,id)=>fx.family===family?[{id,name:fx.name}]:[])
+  }))
+
   let slot = $state(1)
   const algorithm = (n:number) => number('/fx/'+n+'/type',-1)
   const type = $derived(algorithm(slot))
@@ -76,7 +82,11 @@
           <ChevronDown size={16}/>
           <select aria-label="Algorithm" title={'Change FX '+n+' algorithm'} value={algorithm(n)}
             disabled={!fx || !writable()} onchange={e=>choose(n,e.currentTarget)}>
-            {#each effects as item,i}<option value={i}>{item.name}</option>{/each}
+            {#each categories as category}
+              <optgroup label={category.label}>
+                {#each category.algorithms as item}<option value={item.id}>{item.name}</option>{/each}
+              </optgroup>
+            {/each}
           </select>
         </div>
       </div>
@@ -118,7 +128,7 @@
   .slot i{width:7px;height:7px;border-radius:50%;border:1px solid currentColor}
   .selected i{background:currentColor;box-shadow:0 0 7px currentColor}
   .slot b{font-size:14px;letter-spacing:-.25px;font-weight:600;white-space:normal;overflow-wrap:anywhere}
-  .pick{display:grid;place-items:center;position:relative;overflow:hidden;width:38px;border-left:1px solid #ffffff12;color:#b8c2c9}
+  .pick{display:grid;place-items:center;position:relative;overflow:hidden;width:44px;flex:none;border-left:1px solid #ffffff12;color:#b8c2c9}
   .pick:focus-within{outline:2px solid var(--cyan)}
   .pick select{position:absolute;inset:0;opacity:0;width:100%;height:100%;cursor:pointer;padding:0}
   .pick:has(:disabled){opacity:.42}

@@ -3,6 +3,47 @@ import { expect, test, type Page } from '@playwright/test'
 const button=(page:Page,name:string)=>page.getByRole('button',{name,exact:true})
 const panel=(page:Page)=>page.getByRole('region',{name:'Sessions',exact:true})
 
+test('Phone layout · monitor invitations explain linked and unknown bus pairs',async({page},info)=>{
+  const first='/config/buslink/1-2'
+  const last='/config/buslink/5-6'
+  let update!:(frame:object)=>void
+  await page.routeWebSocket('**/ws',ws=>{
+    update=frame=>ws.send(JSON.stringify(frame))
+    update({values:{[first]:1,'/config/buslink/3-4':1,[last]:1,
+      '/bus/1/config/name':'Keys L','/bus/2/config/name':'Keys R'}})
+  })
+  await page.goto('/')
+  await button(page,'Settings').click()
+  const form=panel(page)
+  await form.getByLabel('Session name').fill('Rehearsal')
+  await form.getByRole('combobox',{name:'Role',exact:true}).selectOption('monitor')
+  const picker=form.getByRole('combobox',{name:'Monitor bus',exact:true})
+  const create=button(page,'Create invitation')
+  await expect(picker).toBeDisabled()
+  await expect(create).toBeDisabled()
+  await expect(form.getByRole('status')).toContainText('All six buses are stereo-linked')
+  await expect(form.getByText('Stereo linked',{exact:true})).toHaveCount(3)
+  await expect(form.getByText('Keys L / Keys R')).toBeVisible()
+  await expect(form.getByText('Buses 5–6')).toBeVisible()
+  expect(await form.evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true)
+  await page.screenshot({path:info.outputPath('linked-buses.png')})
+
+  update({removed:[last]})
+  await expect(form.getByText('Link status unknown')).toBeVisible()
+  await expect(form.getByRole('status')).not.toContainText('All six buses')
+  await expect(picker).toBeDisabled()
+  update({values:{[first]:0}})
+  await expect(picker.locator('option')).toHaveCount(3)
+  await picker.selectOption('2')
+  await expect(create).toBeEnabled()
+  update({values:{[first]:1}})
+  await expect(create).toBeDisabled()
+  update({values:{[first]:0}})
+  await expect(picker).toBeEnabled()
+  await expect(picker).toHaveValue('0')
+  await expect(create).toBeDisabled()
+})
+
 async function invite(admin:Page,name:string,role:'viewer'|'operator'|'monitor') {
   const form=panel(admin)
   await form.getByLabel('Session name').fill(name)

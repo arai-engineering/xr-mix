@@ -1,10 +1,11 @@
 <script lang="ts">
   import { clamp, db, defined, number, position, set, signed, ui, writable } from './mixer.svelte'
+  import FxDial from './FxDial.svelte'
 
   let { path, label, kind = 'knob', caption = '', format = (n: number) => Math.round(n*100)+'%',
-    neutral, warning, tint = 'var(--cyan)', unavailable = false, onedit, write, steps } : {
+    neutral, warning, tint = 'var(--cyan)', unavailable = false, onedit, write, steps, fxOrigin } : {
     path:string, label:string, kind?:'knob'|'fader'|'pan'|'band', caption?:string, format?:(n:number)=>string,
-    neutral?:number, warning?:string, tint?:string, unavailable?:boolean, steps?:number,
+    neutral?:number, warning?:string, tint?:string, unavailable?:boolean, steps?:number, fxOrigin?:number,
     onedit?:()=>void, write?:(v:number)=>Promise<unknown>|undefined
   } = $props()
   let editor = $state<HTMLDialogElement>()
@@ -88,6 +89,8 @@
       <div class="cap" style:bottom={value*100+'%'}><i></i></div>
     {:else if kind === 'band'}
       <div class="band-track"><i style:bottom={value*100+'%'}></i></div>
+    {:else if fxOrigin!==undefined}
+      <FxDial {value} {steps} origin={fxOrigin} {unavailable}/>
     {:else}
       <svg viewBox="0 0 64 64" aria-hidden="true">
         <path d="M12 52 A28.28 28.28 0 1 1 52 52" pathLength="100" stroke="#101214" stroke-width="5"/>
@@ -115,7 +118,7 @@
       </form>
     </dialog>
   {:else if onedit}
-    <button class="reading exact" aria-label={'Set '+label} {disabled} onclick={onedit}>{readout}</button>
+    <button class="reading exact" aria-label={'Set '+label} {disabled} onclick={onedit}>{kind==='band'?readout.replace(/ dB$/,''):readout}</button>
   {:else}
     <span class="reading">{readout}</span>
   {/if}

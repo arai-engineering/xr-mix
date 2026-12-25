@@ -221,9 +221,14 @@ export async function leave() {
   } catch (error) { notify((error as Error).message,true) }
 }
 
-export function standaloneBus(bus:number) {
+export function busLink(bus:number) {
+  if (!buses.includes('/bus/'+bus)) return -1
   const first = bus%2 ? bus : bus-1
-  return buses.includes('/bus/'+bus) && number('/config/buslink/'+first+'-'+(first+1),-1)===0
+  return number('/config/buslink/'+first+'-'+(first+1),-1)
+}
+
+export function standaloneBus(bus:number) {
+  return busLink(bus)===0
 }
 
 export function writable(path?:string) {
