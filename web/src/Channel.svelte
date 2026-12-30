@@ -2,7 +2,8 @@
   import {ChevronLeft, ChevronRight, ArrowLeft} from '@lucide/svelte'
   import { name,ui,strips,mixer,label,number,defined,set,seq,channels,buses,dcas,effects,
     sources,returns,pad,palette,writable,signed,db,hz,freq,q,panText,mixPath,soloPath,
-    levels,clamp, } from './mixer.svelte'
+    levels,clamp,edits } from './mixer.svelte'
+  import Processing from './Processing.svelte'
   import Param from './Param.svelte'
   import Control from './Control.svelte'
   import EqGraph from './EqGraph.svelte'
@@ -69,6 +70,9 @@
     <button class="icon" aria-label="Previous strip" onclick={()=>move(strips[(index+strips.length-1)%strips.length])}><ChevronLeft size={18}/></button>
     <button class="icon" aria-label="Next strip" onclick={()=>move(strips[(index+1)%strips.length])}><ChevronRight size={18}/></button>
   </div>
+  {#if channel && ['operator','admin'].includes(mixer.session.role)}
+    {#key id+'-'+edits.revision}<Processing {id}/>{/key}
+  {/if}
   <div class="line mini-strip">
     <small>{label(id)}</small><h2>{name(id)}</h2>
     <div class="led"><i style:width={clamp(1+(levels(id)[0]??-90)/60)*100+'%'}></i></div>
@@ -230,6 +234,7 @@
           {#if !gate}
             <Param label="Ratio" path={proc+'ratio'} options={ratios.map(n=>n+':1')}/>
             <Param label="Detector" path={proc+'det'} options={['Peak','RMS']}/>
+            <Param label="Envelope" path={proc+'env'} options={['Linear','Logarithmic']}/>
             <Param label="Auto" path={proc+'auto'}/>
           {/if}
         </div>

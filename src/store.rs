@@ -14,6 +14,7 @@ pub struct Store {
 pub struct Access {
     pub name: String,
     pub read_only: bool,
+    pub proposal_only: bool,
     pub expires: i64,
     pub last_seen: Option<i64>,
     pub(crate) identity: String,
@@ -26,6 +27,8 @@ pub enum Permit {
     Agent {
         db: Arc<Store>,
         agent: Agent,
+        proposal_only: bool,
+        approved: Option<Arc<crate::advisor::Review>>,
     },
     Browser {
         db: Arc<Store>,
@@ -34,6 +37,25 @@ pub enum Permit {
 }
 
 impl Permit {
+    // Even an accidentally forwarded advisor grant cannot write through
+    // the driver until the host has approved this exact listening check.
+    pub fn check_target(&self, change: &crate::Change, state: &State) -> Result<()> {
+        if let Self::Agent {
+            proposal_only: true,
+            approved,
+            ..
+        } = self
+        {
+            ensure!(
+                approved
+                    .as_ref()
+                    .is_some_and(|r| r.check.change == *change && r.supported(state)),
+                "Advisor request is stale or unapproved"
+            );
+        }
+        Ok(())
+    }
+
     pub fn check(&self) -> Result<()> {
         let (db, agent) = match self {
             Self::Browser { db, access } => {
@@ -43,11 +65,12 @@ impl Permit {
                 );
                 return Ok(());
             }
-            Self::Agent { db, agent } => (db, agent),
+            Self::Agent { db, agent, .. } => (db, agent),
         };
         let valid: bool = db.db().query_row(
             "SELECT EXISTS(SELECT 1 FROM credentials WHERE hash=?1 AND name=?2
-             AND kind='agent' AND expires>unixepoch()
+             AND kind IN ('agent','advisor') AND expires>unixepoch()
+             AND (kind='advisor' OR coalesce((SELECT value FROM settings WHERE key='proposals_only'),0)=0)
              AND (SELECT value FROM settings WHERE key='arm')>unixepoch()
              AND (SELECT value FROM settings WHERE key='session')=?3)",
             params![agent.identity, agent.name, agent.session],
@@ -138,13 +161,13 @@ impl Store {
     }
     pub fn issue(&self, kind: &str, name: &str, token: &str, ttl: i64) -> Result<()> {
         name_ok(name)?;
-        let agent = matches!(kind, "agent" | "viewer");
+        let agent = matches!(kind, "agent" | "viewer" | "advisor");
         {
             let mut db = self.db();
             let tx = db.transaction()?;
             if agent {
                 tx.execute(
-                    "DELETE FROM credentials WHERE kind IN ('agent','viewer') AND name=?1",
+                    "DELETE FROM credentials WHERE kind IN ('agent','viewer','advisor') AND name=?1",
                     [name],
                 )?;
                 tx.execute("DELETE FROM settings WHERE key='seen:'||?1", [name])?;
@@ -165,7 +188,7 @@ impl Store {
         self.db()
             .query_row(
                 "SELECT name,coalesce((SELECT value FROM settings WHERE key='session'),0)
-             FROM credentials WHERE hash=?1 AND kind IN ('agent','viewer') AND expires>unixepoch()",
+             FROM credentials WHERE hash=?1 AND kind IN ('agent','viewer','advisor') AND expires>unixepoch()",
                 [&hash],
                 |r| {
                     Ok(Agent {
@@ -181,23 +204,26 @@ impl Store {
         let agent = self
             .db()
             .query_row(
-                "SELECT hash,(SELECT value FROM settings WHERE key='session') FROM credentials
-             WHERE name=?1 AND kind='agent' AND expires>unixepoch()
+                "SELECT hash,(SELECT value FROM settings WHERE key='session'),kind='advisor' FROM credentials
+             WHERE name=?1 AND kind IN ('agent','advisor') AND expires>unixepoch()
+             AND (kind='advisor' OR coalesce((SELECT value FROM settings WHERE key='proposals_only'),0)=0)
              AND (SELECT value FROM settings WHERE key='arm')>unixepoch()",
                 [name],
                 |r| {
-                    Ok(Agent {
+                    Ok((Agent {
                         name: name.to_owned(),
                         identity: r.get(0)?,
                         session: r.get(1)?,
-                    })
+                    },r.get(2)?))
                 },
             )
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("Agent control is disarmed or read-only"))?;
         Ok(Permit::Agent {
             db: self.clone(),
-            agent,
+            agent: agent.0,
+            proposal_only: agent.1,
+            approved: None,
         })
     }
     pub fn last_mixer(&self) -> Result<Option<IpAddr>> {
@@ -225,7 +251,7 @@ impl Store {
     }
     pub fn revoke_if(&self, name: &str, identity: Option<&str>) -> Result<()> {
         let removed = self.db().execute(
-            "DELETE FROM credentials WHERE kind IN ('agent','viewer') AND name=?1
+            "DELETE FROM credentials WHERE kind IN ('agent','viewer','advisor') AND name=?1
              AND (?2 IS NULL OR hash=?2)",
             params![name, identity],
         )?;
@@ -239,15 +265,20 @@ impl Store {
         Ok(())
     }
     pub fn arm(&self, enabled: bool) -> Result<()> {
+        self.set_arm(enabled, false)
+    }
+    pub fn set_arm(&self, enabled: bool, proposals_only: bool) -> Result<()> {
         // Replace the session even on a rapid disarm/rearm in the same second.
         let was_armed = self.armed();
         self.db().execute(
             "INSERT OR REPLACE INTO settings VALUES
-             ('arm', CASE WHEN ?1 THEN unixepoch()+900 ELSE 0 END), ('session',random())",
-            [enabled],
+             ('arm', CASE WHEN ?1 THEN unixepoch()+900 ELSE 0 END), ('session',random()), ('proposals_only',?2)",
+            [enabled,proposals_only],
         )?;
         if enabled || was_armed {
-            self.mcp_audit(if enabled {
+            self.mcp_audit(if enabled && proposals_only {
+                "Proposals only for 15 minutes"
+            } else if enabled {
                 "Writes armed for 15 minutes"
             } else {
                 "Writes disarmed"
@@ -300,8 +331,8 @@ impl Store {
     fn access(&self) -> Result<Vec<Access>> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT name,kind='viewer',expires,(SELECT value FROM settings WHERE key='seen:'||name),hash
-             FROM credentials WHERE kind IN ('agent','viewer') AND expires>unixepoch()
+            "SELECT name,kind='viewer',expires,(SELECT value FROM settings WHERE key='seen:'||name),hash,kind='advisor'
+             FROM credentials WHERE kind IN ('agent','viewer','advisor') AND expires>unixepoch()
              ORDER BY name COLLATE NOCASE, name"
         )?;
         Ok(stmt
@@ -309,6 +340,7 @@ impl Store {
                 Ok(Access {
                     name: r.get(0)?,
                     read_only: r.get(1)?,
+                    proposal_only: r.get(5)?,
                     expires: r.get(2)?,
                     last_seen: r.get(3)?,
                     identity: r.get(4)?,
@@ -332,6 +364,12 @@ impl Store {
         }
         s.arm_until = deadline;
         s.armed = deadline > 0;
+        s.proposals_only = s.armed
+            && self.db().query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE key='proposals_only' AND value=1)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?;
         for old in s.access.iter().filter(|a| a.expires <= now) {
             self.mcp_audit(&format!("Access expired for {}", old.name))?;
         }
@@ -340,6 +378,12 @@ impl Store {
             .access
             .iter()
             .filter(|a| a.read_only)
+            .map(|a| a.name.clone())
+            .collect();
+        s.reviewers = s
+            .access
+            .iter()
+            .filter(|a| a.proposal_only)
             .map(|a| a.name.clone())
             .collect();
         s.agents = s.access.iter().map(|a| a.name.clone()).collect();

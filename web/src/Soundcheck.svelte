@@ -97,6 +97,12 @@
     </div>
   </div>
   <p>Play the loudest section and keep Studio open. This read-only check tracks input peaks. The shaded band marks −18 to −12 dBFS. Reset returns to live tracking.</p>
+  {#if mode==='held'}
+    <div class="line">
+      <button onclick={()=>ui.page='Insights'}>Review telemetry</button>
+      <small>Opens the latest rolling window and clears this hold. The server keeps measuring.</small>
+    </div>
+  {/if}
   <div class="row">
     <strong role="status" class={{hot:!available || mode==='interrupted'}}>
       {#if mode==='interrupted'}Soundcheck interrupted. Restart with live meters.

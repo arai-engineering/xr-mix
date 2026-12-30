@@ -1,6 +1,6 @@
 //! A single owner of the X AIR socket. The console sends GET responses,
 //! unsolicited /xremote changes and meter blobs to the same ephemeral port.
-use crate::{Change, State, Values, fx, params, store::Permit};
+use crate::{Change, State, Values, fx, params, store::Permit, telemetry};
 use anyhow::{Context, Result, bail, ensure};
 use rosc::{OscMessage, OscPacket, OscType, decoder, encoder};
 use serde_json::{Value, json};
@@ -45,11 +45,11 @@ fn check_write(
     permit: Option<&Permit>,
     applied: usize,
     change: &Change,
-    values: &Values,
+    state: &State,
 ) -> Result<()> {
     if let Some(permit) = permit {
         if let Permit::Browser { access, .. } = permit
-            && !access.allows_change(change, values)
+            && !access.allows_change(change, &state.values)
         {
             return Err(Stopped {
                 applied,
@@ -57,6 +57,9 @@ fn check_write(
             }
             .into());
         }
+        permit
+            .check_target(change, state)
+            .map_err(|reason| Stopped { applied, reason })?;
         permit
             .check()
             .map_err(|reason| Stopped { applied, reason })?;
@@ -121,6 +124,7 @@ pub fn start(addr: Option<SocketAddr>, state: Shared) -> Driver {
                     state.connected = false;
                     state.values.clear();
                     state.meters.clear();
+                    state.telemetry = Default::default();
                 }
                 tokio::select! {
                     _ = active.closed() => return,
@@ -164,16 +168,16 @@ pub(crate) fn message(path: &str, args: Vec<OscType>) -> Result<Vec<u8>> {
     }))?)
 }
 
-async fn send(socket: &UdpSocket, path: &str, args: Vec<OscType>) -> Result<()> {
+pub(crate) async fn send(socket: &UdpSocket, path: &str, args: Vec<OscType>) -> Result<()> {
     socket.send(&message(path, args)?).await?;
     Ok(())
 }
 
-async fn get(socket: &UdpSocket, path: &str) -> Result<()> {
+pub(crate) async fn get(socket: &UdpSocket, path: &str) -> Result<()> {
     send(socket, path, Vec::new()).await
 }
 
-async fn receive(socket: &UdpSocket) -> Result<OscMessage> {
+pub(crate) async fn receive(socket: &UdpSocket) -> Result<OscMessage> {
     let mut buffer = [0; 4096];
     loop {
         let n = socket.recv(&mut buffer).await?;
@@ -219,6 +223,7 @@ struct Live<'a> {
     last_info: Instant,
     last_packet: Instant,
     last_meter: BTreeMap<String, Instant>,
+    detail_channel: Option<u8>,
     next_keepalive: Instant,
 }
 
@@ -256,6 +261,7 @@ impl<'a> Live<'a> {
             last_info: Instant::now(),
             last_packet: Instant::now(),
             last_meter: BTreeMap::new(),
+            detail_channel: None,
             next_keepalive: Instant::now(),
         };
         let paths = params::paths();
@@ -282,6 +288,11 @@ impl<'a> Live<'a> {
                     }
                 }
                 _ = transport.tick(), if !syncing => {
+                    // Bound stale analyzer attribution after a lost /xremote
+                    // notification. This reads the shared selection only.
+                    for path in telemetry::RTA_PATHS {
+                        get(&live.socket, path).await?;
+                    }
                     // Elapsed/remaining time can advance without an
                     // /xremote event from the recorder.
                     for path in ["/-stat/usbmounted", "/-stat/tape/state", "/-stat/tape/etime", "/-stat/tape/rtime"] {
@@ -336,8 +347,13 @@ impl<'a> Live<'a> {
         // Expire each bank independently. A live control connection
         // does not imply the last spectrum or meter reading is fresh.
         let before = self.last_meter.len();
-        self.last_meter
-            .retain(|_, t| t.elapsed() < Duration::from_secs(1));
+        let selected = {
+            let s = self.state.read().await;
+            self.last_meter.retain(|id, t| {
+                t.elapsed() < Duration::from_secs(1) && !s.telemetry.awaiting_analyzer(id)
+            });
+            telemetry::selected(&s)
+        };
         if self.last_meter.len() != before {
             self.state
                 .write()
@@ -345,19 +361,52 @@ impl<'a> Live<'a> {
                 .meters
                 .retain(|id, _| self.last_meter.contains_key(id));
         }
-        if Instant::now() >= self.next_keepalive {
+        let renew = Instant::now() >= self.next_keepalive;
+        // Follow the operator's shared analyzer selection with a read-only
+        // meter subscription. Never change the RTA source to collect data.
+        if self.detail_channel != selected {
+            self.detail_channel = selected;
+            self.last_meter.remove("0");
+            let mut s = self.state.write().await;
+            s.telemetry.detail_requested();
+            s.meters.remove("0");
+            drop(s);
+            if !renew && let Some(channel) = selected {
+                self.request_detail(channel).await?;
+            }
+        }
+        if renew {
             get(&self.socket, "/xinfo").await?;
             get(&self.socket, "/xremote").await?;
             for (id, _) in BANKS {
-                let mut args = vec![OscType::String(format!("/meters/{id}"))];
                 if id == "0" {
-                    args.push(OscType::Int(0));
+                    if let Some(channel) = selected {
+                        self.request_detail(channel).await?;
+                    }
+                    continue;
                 }
-                send(&self.socket, "/meters", args).await?;
+                send(
+                    &self.socket,
+                    "/meters",
+                    vec![OscType::String(format!("/meters/{id}"))],
+                )
+                .await?;
             }
             self.next_keepalive = Instant::now() + Duration::from_secs(4);
         }
         Ok(())
+    }
+
+    async fn request_detail(&self, channel: u8) -> Result<()> {
+        send(
+            &self.socket,
+            "/meters",
+            vec![
+                OscType::String("/meters/0".into()),
+                OscType::Int(i32::from(channel) - 1),
+            ],
+        )
+        .await
     }
 
     async fn observe(&mut self, msg: OscMessage) -> Result<Option<Change>> {
@@ -371,23 +420,38 @@ impl<'a> Live<'a> {
             if let [OscType::Blob(bytes)] = &msg.args[..]
                 && let Some(values) = meter(id, bytes)
             {
+                let mut s = self.state.write().await;
+                if (id == "0"
+                    && (self.detail_channel.is_none()
+                        || self.detail_channel != telemetry::selected(&s)))
+                    || s.telemetry.awaiting_analyzer(id)
+                {
+                    return Ok(None);
+                }
                 self.last_meter.insert(id.to_owned(), Instant::now());
-                self.state
-                    .write()
-                    .await
-                    .meters
-                    .insert(id.to_owned(), values);
+                if s.connected && (id != "4" || telemetry::analyzer_known(&s)) {
+                    s.telemetry.observe(id, &values);
+                }
+                s.meters.insert(id.to_owned(), values);
             } else {
+                if BANKS.iter().any(|(bank, _)| *bank == id) {
+                    self.last_meter.remove(id);
+                    let mut s = self.state.write().await;
+                    s.meters.remove(id);
+                    s.telemetry.invalid(id);
+                }
                 return Ok(None);
             }
         } else if let [arg] = &msg.args[..]
             && let Some(value) = params::decode(&path, arg)
         {
             let mut s = self.state.write().await;
-            let changed = s
-                .values
-                .insert(path.clone(), value.clone())
-                .is_some_and(|old| old != value);
+            s.telemetry.confirm_analyzer(&path);
+            let old = s.values.insert(path.clone(), value.clone());
+            if s.connected && old.as_ref() != Some(&value) {
+                telemetry::changed(&mut s, &path);
+            }
+            let changed = old.is_some_and(|old| old != value);
             if changed && let Some(prefixes) = refresh_prefixes(&path) {
                 if path.starts_with("/fx/") {
                     s.values.retain(|p, _| !p.starts_with(&prefixes[0]));
@@ -416,10 +480,49 @@ impl<'a> Live<'a> {
             self.last_packet = Instant::now();
             return Ok(Some(Change { path, value }));
         } else {
+            // A malformed selection event may indicate a new, unsupported
+            // source or tap. Stop attributing readings to the old one now.
+            if telemetry::RTA_PATHS.contains(&path.as_str()) {
+                let mut s = self.state.write().await;
+                s.values.remove(&path);
+                s.telemetry.lose_analyzer();
+                for id in ["0", "4"] {
+                    self.last_meter.remove(id);
+                    s.meters.remove(id);
+                }
+            }
             return Ok(None);
         }
         self.last_packet = Instant::now();
         Ok(None)
+    }
+
+    // Only the supervised, single-parameter advisor path incurs this extra
+    // traffic. Keep processing meter and /xremote packets during the check.
+    async fn verify_review(&mut self, expected: Values) -> Result<()> {
+        let expected: Vec<_> = expected.into_iter().collect();
+        for group in expected.chunks(4) {
+            let mut pending: Values = group.iter().cloned().collect();
+            for path in pending.keys() {
+                get(&self.socket, path).await?;
+            }
+            let deadline = Instant::now() + Duration::from_millis(180);
+            while !pending.is_empty() {
+                let msg = time::timeout_at(deadline, receive(&self.socket))
+                    .await
+                    .context("Missing settings during advisor recheck")??;
+                if let Some(actual) = self.observe(msg).await?
+                    && let Some(want) = pending.remove(&actual.path)
+                {
+                    ensure!(
+                        want == actual.value,
+                        "{} changed during advisor recheck",
+                        actual.path
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn apply(
@@ -428,6 +531,19 @@ impl<'a> Live<'a> {
         permit: Option<&Permit>,
         fx: &Values,
     ) -> Result<()> {
+        if let Some(Permit::Agent {
+            proposal_only: true,
+            approved: Some(review),
+            ..
+        }) = permit
+        {
+            let expected = review
+                .readbacks(&self.state.read().await.values)
+                .map_err(|reason| Stopped { applied: 0, reason })?;
+            self.verify_review(expected)
+                .await
+                .map_err(|reason| Stopped { applied: 0, reason })?;
+        }
         for (i, c) in changes.iter().enumerate() {
             self.maintain().await?;
             let arg = {
@@ -446,7 +562,7 @@ impl<'a> Live<'a> {
             let packet = message(&c.path, vec![arg])?;
             loop {
                 self.socket.writable().await?;
-                check_write(permit, i, c, &self.state.read().await.values)?;
+                check_write(permit, i, c, &*self.state.read().await)?;
                 match self.socket.try_send(&packet) {
                     Ok(_) => break,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
@@ -818,8 +934,7 @@ fn demo_levels(s: &mut State, t: f32) {
             }
         }
         let post = if live { pre + gain } else { -128.0 };
-        // The real /meters/0 request uses selector zero (channel 1).
-        if i == 0 {
+        if i == source {
             detail = vec![
                 pre,
                 pre,
@@ -908,6 +1023,15 @@ fn demo_levels(s: &mut State, t: f32) {
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
     .collect();
+    if telemetry::selected(s).is_none() {
+        s.meters.remove("0");
+    }
+    for path in telemetry::RTA_PATHS {
+        s.telemetry.confirm_analyzer(path);
+    }
+    for (id, values) in &s.meters {
+        s.telemetry.observe(id, values);
+    }
 }
 
 async fn demo_batch(
@@ -925,9 +1049,12 @@ async fn demo_batch(
             tokio::task::yield_now().await;
             s = state.write().await;
         }
-        check_write(permit, i, &change, &s.values)?;
+        check_write(permit, i, &change, &s)?;
         fx::check_algorithm(&change.path, fx, &s.values)?;
         params::validate(&change, &s.values)?;
+        if s.values.get(&change.path) != Some(&change.value) {
+            telemetry::changed(&mut s, &change.path);
+        }
         demo_apply(&mut s.values, change);
     }
     Ok(())
@@ -1049,7 +1176,9 @@ mod tests {
                     .iter()
                     .all(|p| p.contains("/par/") || s.values.contains_key(p))
             );
-            for (key, n) in BANKS {
+            // Main LR has no input-specific detail subscription.
+            assert!(!s.meters.contains_key("0"));
+            for (key, n) in BANKS.into_iter().filter(|(id, _)| *id != "0") {
                 assert_eq!(s.meters[key].len(), n);
             }
         }
@@ -1121,6 +1250,117 @@ mod tests {
         revoke?;
         assert_eq!(result.unwrap_err().downcast::<Stopped>()?.applied, 1);
         assert_eq!(state.read().await.values["/lr/mix/on"], 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn advisor_recheck_gets_only_and_refuses_missing_or_changed_values() -> Result<()> {
+        let client = UdpSocket::bind("127.0.0.1:0").await?;
+        let mixer = UdpSocket::bind("127.0.0.1:0").await?;
+        client.connect(mixer.local_addr()?).await?;
+        mixer.connect(client.local_addr()?).await?;
+        let state = Arc::new(RwLock::new(State {
+            connected: true,
+            values: demo_values(),
+            ..State::default()
+        }));
+        let mut session = Live {
+            socket: client,
+            state: &state,
+            refresh: VecDeque::new(),
+            last_info: Instant::now(),
+            last_packet: Instant::now(),
+            last_meter: BTreeMap::new(),
+            detail_channel: None,
+            next_keepalive: Instant::now() + Duration::from_secs(4),
+        };
+        let key = "/ch/01/mix/on";
+        for reply in [Some(1), Some(0), None] {
+            let expected = Values::from([(key.into(), json!(1))]);
+            let (verified, responded) = tokio::join!(session.verify_review(expected), async {
+                let request = time::timeout(Duration::from_secs(1), receive(&mixer)).await??;
+                assert_eq!(request.addr, key);
+                assert!(request.args.is_empty());
+                if let Some(value) = reply {
+                    send(&mixer, key, vec![OscType::Int(value)]).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+            responded?;
+            assert_eq!(verified.is_ok(), reply == Some(1));
+        }
+        assert_eq!(state.read().await.values[key], 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn detail_follows_the_requested_input_without_writing_the_analyzer() -> Result<()> {
+        let client = UdpSocket::bind("127.0.0.1:0").await?;
+        let mixer = UdpSocket::bind("127.0.0.1:0").await?;
+        client.connect(mixer.local_addr()?).await?;
+        mixer.connect(client.local_addr()?).await?;
+        let state = Arc::new(RwLock::new(State {
+            connected: true,
+            values: demo_values(),
+            ..State::default()
+        }));
+        let mut session = Live {
+            socket: client,
+            state: &state,
+            refresh: VecDeque::new(),
+            last_info: Instant::now(),
+            last_packet: Instant::now(),
+            last_meter: BTreeMap::new(),
+            detail_channel: None,
+            next_keepalive: Instant::now() + Duration::from_secs(4),
+        };
+        let source = |v| OscMessage {
+            addr: "/-stat/rta/source".into(),
+            args: vec![OscType::Int(v)],
+        };
+        let frame = |id, count| OscMessage {
+            addr: format!("/meters/{id}"),
+            args: vec![OscType::Blob(blob(count))],
+        };
+        session.observe(source(8)).await?;
+        session.maintain().await?;
+        let request = time::timeout(Duration::from_secs(1), receive(&mixer)).await??;
+        assert_eq!(request.addr, "/meters");
+        assert_eq!(
+            request.args,
+            vec![OscType::String("/meters/0".into()), OscType::Int(8)]
+        );
+        // Late source-free packets during the switch must not populate either bank.
+        session.observe(frame(0, 8)).await?;
+        session.observe(frame(4, 100)).await?;
+        assert!(state.read().await.meters.is_empty());
+        session.observe(source(31)).await?;
+        session.maintain().await?;
+        session.observe(frame(0, 8)).await?;
+        assert!(session.detail_channel.is_none());
+        assert!(state.read().await.meters.is_empty());
+        {
+            let mut s = state.write().await;
+            s.telemetry.fill_window([-15.; 40], [-2.; 39], [-50.; 100]);
+            s.meters.insert("4".into(), vec![-50.; 100]);
+            assert!(s.telemetry.current(15, true));
+        }
+        session.observe(source(99)).await?;
+        {
+            let s = state.read().await;
+            assert!(!s.telemetry.current(15, true));
+            assert!(s.telemetry.current(15, false));
+            assert!(!s.meters.contains_key("4"));
+            assert!(!s.values.contains_key("/-stat/rta/source"));
+        }
+        // A malformed frame immediately removes the bank's previous good data.
+        session.observe(frame(1, 40)).await?;
+        assert!(state.read().await.meters.contains_key("1"));
+        let generation = state.read().await.telemetry.generation();
+        session.observe(frame(1, 39)).await?;
+        let s = state.read().await;
+        assert!(s.meters.is_empty());
+        assert_ne!(s.telemetry.generation(), generation);
         Ok(())
     }
 
@@ -1292,6 +1532,7 @@ mod tests {
             last_info: Instant::now(),
             last_packet: Instant::now(),
             last_meter: BTreeMap::new(),
+            detail_channel: None,
             next_keepalive: Instant::now() + Duration::from_secs(4),
         };
         let fake = async {

@@ -9,6 +9,8 @@ pub struct Proposal {
     pub id: String,
     pub agent: String,
     pub changes: Vec<Change>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<crate::advisor::Review>,
     #[serde(skip)]
     pub created: Instant,
     #[serde(skip)]
@@ -27,6 +29,10 @@ impl Proposal {
         state.connected
             && self.epoch == state.epoch
             && self.seconds_left() > 0
+            && self
+                .review
+                .as_ref()
+                .is_none_or(|review| review.current(state))
             && self
                 .before
                 .iter()
@@ -179,6 +185,46 @@ pub fn validate(s: &State, changes: &[Change]) -> Result<(bool, Values)> {
     Ok((guarded, fx::snapshot(changes, &[], &s.values)?))
 }
 
+// Values sent through browsers may lose their last JSON decimal. The console
+// represents normalized levels as OSC float32.
+fn same_value(a: &Value, b: &Value) -> bool {
+    a == b || matches!((a.as_f64(),b.as_f64()), (Some(a),Some(b)) if (a as f32)==(b as f32))
+}
+
+fn recovery(state: &State, backup: &Value) -> Result<(Values, Vec<String>)> {
+    ensure!(
+        state.connected && !state.model.is_empty(),
+        "Wait for mixer synchronization"
+    );
+    ensure!(
+        backup["model"] == state.model && backup["demo"] == state.demo,
+        "Backup must match this mixer model and simulator mode"
+    );
+    let values: Values =
+        serde_json::from_value(backup["values"].clone()).context("Invalid backup values")?;
+    let mut scene = Values::new();
+    let mut excluded = Vec::new();
+    for (path, value) in values {
+        if params::scene_safe(&path) && state.values.contains_key(&path) {
+            params::validate(
+                &Change {
+                    path: path.clone(),
+                    value: value.clone(),
+                },
+                &state.values,
+            )?;
+            scene.insert(path, value);
+        } else {
+            excluded.push(path);
+        }
+    }
+    ensure!(
+        !scene.is_empty(),
+        "Backup contains no compatible scene settings"
+    );
+    Ok((scene, excluded))
+}
+
 impl App {
     pub async fn command(&self, agent: Option<Agent>, body: Value) -> Result<Value> {
         self.run_command(agent, None, body).await
@@ -225,7 +271,12 @@ impl App {
                 "disarm" => self.db.arm(false)?,
                 "arm" => {
                     ensure!(self.state.read().await.connected, "Mixer offline");
-                    self.db.arm(true)?;
+                    let proposals_only = match body.get("proposals_only") {
+                        None => false,
+                        Some(Value::Bool(mode)) => *mode,
+                        _ => bail!("Unknown agent permission mode"),
+                    };
+                    self.db.set_arm(true, proposals_only)?;
                 }
                 _ => self.db.revoke_if(name, body["identity"].as_str())?,
             }
@@ -245,17 +296,24 @@ impl App {
             p.check()?;
         }
         let mut permit = browser_permit;
+        let mut review = None;
+        let mut proposed_at = Instant::now();
+        let mut advisory = false;
         if let Some(a) = &agent {
+            let access = state
+                .access
+                .iter()
+                .find(|entry| entry.identity == a.identity)
+                .context("Agent revoked")?;
+            advisory = access.proposal_only;
             ensure!(
-                state
-                    .access
-                    .iter()
-                    .any(|entry| entry.identity == a.identity),
-                "Agent revoked"
-            );
-            ensure!(
-                matches!(action, "scene" | "validate" | "save" | "recall" | "set"),
-                "Console only"
+                matches!(action, "scene" | "validate")
+                    || if advisory {
+                        action == "propose"
+                    } else {
+                        matches!(action, "save" | "recall" | "set")
+                    },
+                "Permission denied. Advisors can only submit a measured listening check"
             );
             if !matches!(action, "scene" | "validate") {
                 let allowed = self.db.permit(&a.name)?;
@@ -267,8 +325,41 @@ impl App {
             }
         }
         let mut changes = Vec::new();
+        let mut receipt = None;
         match action {
+            "propose" => {
+                let (check, created) = crate::advisor::select(
+                    &mut state,
+                    agent.as_ref().context("Advisor only")?,
+                    body["selection"].clone(),
+                )?;
+                changes.push(check.check.change.clone());
+                review = Some(check);
+                proposed_at = created;
+            }
             "scene" => return Ok(json!(self.db.scene(name)?)),
+            "backup" | "review_backup" | "recover" => {
+                ensure!(
+                    browser.is_some_and(|user| user.role == "admin"),
+                    "Host admin only"
+                );
+                if action == "backup" {
+                    ensure!(
+                        state.connected && !state.values.is_empty(),
+                        "Cannot back up offline state"
+                    );
+                    return Ok(
+                        json!({"model":state.model, "demo":state.demo, "values":state.values}),
+                    );
+                }
+                let (values, excluded) = recovery(&state, &body["backup"])?;
+                if action == "review_backup" {
+                    return Ok(json!({"values":values,"excluded":excluded}));
+                }
+                // Recovery can only create a new local scene. A separate
+                // confirmed recall is necessary before any live change.
+                self.db.save(name, &values, false)?;
+            }
             "save" | "import" => {
                 let mut values: Values = if action == "save" {
                     ensure!(state.connected, "Mixer offline");
@@ -300,7 +391,22 @@ impl App {
                     .get("paths")
                     .map(|v| serde_json::from_value(v.clone()))
                     .transpose()?;
-                for (path, value) in self.db.scene(name)? {
+                let scene = self.db.scene(name)?;
+                if browser.is_some()
+                    && let Some(target) = body.get("target")
+                {
+                    let target: Values = serde_json::from_value(target.clone())?;
+                    ensure!(
+                        body["epoch"].as_u64() == Some(state.epoch)
+                            && body["generation"].as_u64() == Some(state.telemetry.generation())
+                            && scene.len() == target.len()
+                            && target.iter().all(|(k, v)| scene
+                                .get(k)
+                                .is_some_and(|actual| same_value(v, actual))),
+                        "Scene or mixer changed. Reload the scene and review again"
+                    );
+                }
+                for (path, value) in scene {
                     if selection
                         .as_ref()
                         .is_some_and(|paths| !paths.contains(&path))
@@ -326,7 +432,7 @@ impl App {
                     .position(|p| body["id"] == p.id)
                     .context("Proposal expired")?;
                 ensure!(action == "reject" || confirm, "Confirm approval");
-                let proposal = state.pending.remove(i);
+                let mut proposal = state.pending.remove(i);
                 let count = proposal.changes.len();
                 who = proposal.agent.clone();
                 if action == "approve" {
@@ -334,6 +440,21 @@ impl App {
                         self.db
                             .mcp_audit(&format!("{who} · stale request blocked"))?;
                         bail!("Mixer changed. Request a new proposal.");
+                    }
+                    if let Some(review) = proposal.review {
+                        ensure!(
+                            review.supported(&state),
+                            "Evidence changed. Request a fresh report"
+                        );
+                        let store::Permit::Agent {
+                            approved,
+                            proposal_only: true,
+                            ..
+                        } = &mut proposal.permit
+                        else {
+                            bail!("Invalid advisor grant")
+                        };
+                        *approved = Some(std::sync::Arc::new(review));
                     }
                     proposal.permit.check()?;
                     permit = Some(proposal.permit);
@@ -365,7 +486,32 @@ impl App {
                         .mcp_audit(&format!("{who} · approval blocked during validation"));
                 }
             })?;
-            let guarded = guarded || action == "recall";
+            let guarded = guarded || action == "recall" || advisory;
+            if matches!(action, "set" | "approve")
+                && browser.is_some_and(|user| matches!(user.role.as_str(), "admin" | "operator"))
+            {
+                if body.get("expected").is_some() || body.get("epoch").is_some() {
+                    let expected: Values = serde_json::from_value(body["expected"].clone())?;
+                    ensure!(
+                        body["epoch"].as_u64() == Some(state.epoch)
+                            && !expected.is_empty()
+                            && expected.iter().all(|(k, want)| state
+                                .values
+                                .get(k)
+                                .is_some_and(|v| same_value(v, want))),
+                        "Mix changed. Review the current values before retrying"
+                    );
+                }
+                let mut before = Values::new();
+                for edit in &changes {
+                    for key in std::iter::once(edit.path.clone())
+                        .chain(crate::driver::linked_paths(&edit.path, &state.values))
+                    {
+                        before.insert(key.clone(), state.values[&key].clone());
+                    }
+                }
+                receipt = Some((state.epoch, before));
+            }
             if action == "set" && agent.is_none() {
                 ensure!(
                     fx.iter()
@@ -387,19 +533,30 @@ impl App {
                     .map(|c| (c.path.clone(), state.values[&c.path].clone()))
                     .collect();
                 before.extend(fx);
+                for c in &changes {
+                    for key in crate::driver::linked_paths(&c.path, &state.values) {
+                        before.insert(key.clone(), state.values[&key].clone());
+                    }
+                }
+                if let Some(r) = &review {
+                    before.extend(crate::advisor::context(&state.values, r.check.channel));
+                }
                 let epoch = state.epoch;
                 state.pending.push(Proposal {
                     id: id.clone(),
                     agent: a.name.clone(),
                     permit: permit.context("Missing agent write permission")?,
                     changes,
-                    created: Instant::now(),
+                    created: proposed_at,
+                    review,
                     before,
                     epoch,
                 });
                 self.db
                     .mcp_audit(&format!("{who} · requested {n} guarded changes"))?;
-                return Ok(json!({"pending":id,"expires_in_seconds":120}));
+                return Ok(
+                    json!({"pending":id,"expires_in_seconds":120u64.saturating_sub(proposed_at.elapsed().as_secs())}),
+                );
             }
             let first = changes[0].path.clone();
             if action == "approve" {
@@ -425,6 +582,19 @@ impl App {
             self.db.audit(&format!("{who} {action} {name}"))?;
         }
         self.db.refresh(&mut state)?;
+        if let Some((epoch, before)) = receipt {
+            ensure!(
+                state.connected && state.epoch == epoch,
+                "Connection changed. Review mixer state"
+            );
+            let applied: Values = before
+                .keys()
+                .filter_map(|k| state.values.get(k).map(|v| (k.clone(), v.clone())))
+                .collect();
+            return Ok(
+                json!({"applied":n,"epoch":epoch,"before_values":before,"applied_values":applied}),
+            );
+        }
         Ok(json!({"applied":n}))
     }
 }
@@ -587,5 +757,43 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(app.state.read().await.values[path], before);
+    }
+
+    #[tokio::test]
+    async fn recovery_is_admin_only_and_cannot_recall_or_overwrite() -> Result<()> {
+        let app = crate::test_app().await;
+        let user = crate::sessions::BrowserSession::demo();
+        let mut operator = user.clone();
+        operator.role = "operator".into();
+        let export = json!({"action":"backup"});
+        assert!(
+            app.browser_command(&operator, export.clone())
+                .await
+                .is_err()
+        );
+        let backup = app.browser_command(&user, export).await?;
+        assert!(backup.get("agents").is_none() && backup.get("mixer_ip").is_none());
+        let key = "/ch/01/mix/fader";
+        let old = backup["values"][key].clone();
+        let mut data = json!({"action":"recover","name":"Recovery","backup":backup});
+        data["backup"]["values"] = json!({(key):0.18,"/headamp/01/phantom":1,"/-snap/load":4});
+        assert!(app.browser_command(&operator, data.clone()).await.is_err());
+        data["backup"]["model"] = json!("other");
+        assert!(app.browser_command(&user, data.clone()).await.is_err());
+        data["backup"]["model"] = backup["model"].clone();
+        data["backup"]["demo"] = json!(false);
+        assert!(app.browser_command(&user, data.clone()).await.is_err());
+        data["backup"]["demo"] = json!(true);
+        app.browser_command(&user, data.clone()).await?;
+        assert_eq!(app.state.read().await.values[key], old);
+        assert_eq!(json!(app.db.scene("Recovery")?), json!({(key):0.18}));
+        data["confirm"] = json!(true);
+        assert!(app.browser_command(&user, data).await.is_err());
+        let s = app.state.read().await;
+        let recall = json!({"action":"recall","name":"Recovery","target":{(key):0.4},"generation":s.telemetry.generation(),"epoch":s.epoch,"confirm":true});
+        drop(s);
+        assert!(app.browser_command(&user, recall).await.is_err());
+        assert_eq!(app.state.read().await.values[key], old);
+        Ok(())
     }
 }

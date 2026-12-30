@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import {
-    AudioLines, SlidersVertical, ChartNoAxesColumn, Route, PanelsTopLeft, Save,
+    AudioLines, Activity, SlidersVertical, ChartNoAxesColumn, Route, PanelsTopLeft, Save,
     LockKeyhole, LockKeyholeOpen, Bot, Settings2, Usb, Layers,
     MousePointer2, Headphones, Plus, X, Radio, ArrowRight, Terminal
   } from '@lucide/svelte'
@@ -10,6 +10,8 @@
   import Strip from './Strip.svelte'
   import Spectrum from './Spectrum.svelte'
   import Channel from './Channel.svelte'
+  import Insights from './Insights.svelte'
+  import MixHistory from './MixHistory.svelte'
   import Analyzer from './Analyzer.svelte'
   import Routing from './Routing.svelte'
   import Library from './Library.svelte'
@@ -20,7 +22,8 @@
     {title:'Mixer',icon:SlidersVertical}, {title:'Channel',icon:AudioLines},
     {title:'Analyzer',icon:ChartNoAxesColumn},{title:'Routing',icon:Route},
     {title:'Effects',icon:PanelsTopLeft},{title:'Scenes',icon:Save},
-    {title:'USB',icon:Usb},{title:'Agents',icon:Bot},{title:'Settings',icon:Settings2}
+    {title:'USB',icon:Usb},{title:'Agents',icon:Bot},{title:'Settings',icon:Settings2},
+    {title:'Insights',icon:Activity}
   ]
   const tabs = $derived(pages.filter(tab=>tab.title!=='Agents' || mixer.session.role==='admin'))
   const base: Record<string,string[]> = {
@@ -63,7 +66,7 @@
       const key=event.key.toLowerCase()
       if(key==='l') ui.locked=!ui.locked
       if(key==='r') ui.peakReset++
-      if(/^[1-9]$/.test(key) && tabs[Number(key)-1]) browse(tabs[Number(key)-1].title)
+      if(/^[0-9]$/.test(key) && tabs[(Number(key)||10)-1]) browse(tabs[(Number(key)||10)-1].title)
       if(ui.page==='Mixer' && (key==='[' || key===']')) {
         const labels=Object.keys(banks)
         ui.bank=labels[(labels.indexOf(ui.bank)+labels.length+(key==='['?-1:1))%labels.length]
@@ -186,6 +189,7 @@
           {status}
         </button>
         {#if mixer.session.role!=='viewer'}
+        <MixHistory/>
         <button class={['icon', { enabled: ui.locked }]} aria-label={ui.locked?'Unlock console':'Lock console'}
           title={ui.locked?'Unlock console':'Lock console'} onclick={() => ui.locked=!ui.locked}>
           {#if ui.locked}<LockKeyhole size={17}/>{:else}<LockKeyholeOpen size={17}/>{/if}
@@ -228,6 +232,7 @@
         {#key ui.page}
           <div class="workspace">
             {#if ui.page==='Channel'}<Channel/>
+            {:else if ui.page==='Insights'}<Insights/>
             {:else if ui.page==='Analyzer'}<Analyzer/>
             {:else if ui.page==='Routing'}<Routing/>
             {:else if ui.page==='Effects' || ui.page==='USB'}<Rack/>

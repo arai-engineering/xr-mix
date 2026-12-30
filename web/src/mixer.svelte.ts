@@ -1,3 +1,5 @@
+import { changesTo, equal, receipt, record, snapshot, type Edit } from './processing'
+
 export type Value = string | number
 export type Values = Record<string, Value>
 export type Change = { path: string, value: Value }
@@ -13,6 +15,9 @@ interface MixerState {
   session: Session
   demo: boolean
   connected: boolean
+  epoch: number
+  generation: number
+  proposals_only: boolean
   armed: boolean
   model: string
   mixer_ip: string | null
@@ -23,18 +28,25 @@ interface MixerState {
   scenes: string[]
   agents: string[]
   viewers: string[]
-  pending: { id: string, agent: string, changes: Change[] }[]
+  reviewers: string[]
+  pending: { id: string, agent: string, changes: Change[], review?: {check:{evidence:string,suggestion:string,limitation:string}} }[]
   activity: string[]
   profile?: { layers: Record<string, string[]>, loops: [string, string][], groups?: string[] }
 }
 
 const blank = (): MixerState => ({
   session: {id:'', name:'', role:'viewer', bus:null},
-  version:'', demo: false, connected: false, armed: false, model: '', mixer_ip: null, firmware: '',
-  values: {}, fxIntegers: null, meters: {}, scenes: [], agents: [], viewers: [], activity: [], pending: []
+  version:'', demo: false, connected: false, epoch:0, generation:0, armed: false, proposals_only:false, model: '', mixer_ip: null, firmware: '',
+  values: {}, fxIntegers: null, meters: {}, scenes: [], agents: [], viewers: [], reviewers:[], activity: [], pending: []
 })
 
 export const mixer = $state(blank())
+export const edits = $state({ undo:[] as Edit[], redo:[] as Edit[], pending:0, revision:0 })
+export function clearEdits() {
+  edits.undo=[]
+  edits.redo=[]
+  edits.revision++
+}
 export const ui = $state({
   page: 'Mixer', detail: 'EQ', selected: '/ch/01', bank: '1–8', send: 0,
   locked: false, pairing: false, joining: false, online: false, message: '', fault: false,
@@ -114,6 +126,7 @@ export function notify(message: string, fault = false) {
 
 function patch(state: Partial<MixerState> & {removed?:string[]}, fresh = false) {
   const { values, removed, ...rest } = state
+  if(fresh || state.connected===false || (state.epoch!==undefined && state.epoch!==mixer.epoch)) clearEdits()
   if (fresh) Object.assign(mixer, blank(), state)
   else {
     for (const path of removed ?? []) delete mixer.values[path]
@@ -124,9 +137,9 @@ function patch(state: Partial<MixerState> & {removed?:string[]}, fresh = false) 
   }
 }
 
-export async function api(url: string, body?: object, method = 'GET') {
-  const res = await fetch('/api/' + url, body === undefined ? {method,cache:'no-store'} : {
-    method:'POST', headers:{ 'Content-Type':'application/json' }, body: JSON.stringify(body)
+export async function api(url: string, body?: object, method = 'GET', signal?: AbortSignal) {
+  const res = await fetch('/api/' + url, body === undefined ? {method,cache:'no-store',signal} : {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body: JSON.stringify(body), signal
   })
   if (res.status === 401) {
     // A failed invitation must leave the current session intact.
@@ -241,7 +254,7 @@ export function writable(path?:string) {
   return tap>=0 && tap<=4
 }
 
-export async function command(body: Record<string,unknown>, message?: string) {
+export async function command(body: Record<string,unknown>, message?: string, replay=false) {
   if (!ui.online || (ui.locked && body.action !== 'scene')) {
     notify(ui.locked ? 'Unlock the console first' : 'Reconnecting to server', true)
     return
@@ -251,11 +264,49 @@ export async function command(body: Record<string,unknown>, message?: string) {
   if (role==='monitor' && !(body.action==='set' && Array.isArray(body.changes) &&
       body.changes.every(c=>writable(c.path)))) return
   if (role!=='admin' && ['arm','disarm','approve','reject','revoke'].includes(String(body.action))) return
+  // Capture pending proposal paths before approval removes the request.
+  const changes:Change[]|undefined=body.action==='approve'
+    ? mixer.pending.find(req=>req.id===body.id)?.changes
+    : body.action==='set'&&Array.isArray(body.changes) ? body.changes : undefined
+  const paths=changes&&writable() ? changes.map(c=>c.path) : []
+  const context=snapshot(mixer.values,paths)
+  const revision=edits.revision
+  if(context) edits.pending++
   try {
     const result = await api('command',body)
+    if(revision===edits.revision && !replay){
+      if(body.action==='recall') clearEdits()
+      if(context){
+        const edit=result.epoch===mixer.epoch
+          ? receipt(context,paths,result,body.action==='set' && !body.expected) : undefined
+        if(edit){
+          if(!equal(edit.before,edit.after)){
+            record(edits.undo,edit)
+            edits.redo=[]
+          }
+        }else clearEdits()
+      }
+    }
     if (message) notify(message)
     return result
   } catch (error) { notify((error as Error).message, true) }
+  finally { if(context) edits.pending-- }
+}
+
+export async function replayEdit(direction:'undo'|'redo') {
+  const stack=edits[direction]
+  const current=stack.at(-1)
+  if(!writable() || !current || edits.pending) return
+  const expected=direction==='undo'?current.after:current.before
+  const target=direction==='undo'?current.before:current.after
+  if(!equal(expected,mixer.values)) return notify('Mix changed. Check the live settings.',true)
+  const changes=changesTo(current.paths,expected,target)
+  const result=await command({action:'set',changes,expected,epoch:mixer.epoch},undefined,true)
+  if(!result) return false
+  if(stack.at(-1)!==current || edits[direction]!==stack) return
+  stack.pop()
+  const opposite=direction==='undo'?'redo':'undo'
+  edits[opposite].push(current)
 }
 
 export function change(changes: Change[], warning?: string) {

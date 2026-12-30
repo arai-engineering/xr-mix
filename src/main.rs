@@ -1,3 +1,4 @@
+mod advisor;
 mod control;
 mod dashboard;
 mod discovery;
@@ -8,7 +9,9 @@ mod params;
 mod server;
 mod sessions;
 mod setup;
+mod snapshots;
 mod store;
+mod telemetry;
 mod terminal;
 
 use anyhow::{Context, Result, ensure};
@@ -55,11 +58,17 @@ pub struct State {
     pub epoch: u64,
     pub values: Values,
     pub meters: BTreeMap<String, Vec<f32>>,
+    #[serde(skip)]
+    pub telemetry: telemetry::History,
+    #[serde(skip)]
+    reports: BTreeMap<String, advisor::Report>,
     pub profile: Option<Profile>,
     pub scenes: Vec<String>,
     pub agents: Vec<String>,
     pub viewers: Vec<String>,
+    pub reviewers: Vec<String>,
     pub armed: bool,
+    pub proposals_only: bool,
     #[serde(skip)]
     pub arm_until: i64,
     #[serde(skip)]
@@ -192,12 +201,19 @@ enum Action {
         /// Disallow edits even when armed.
         #[arg(long)]
         read_only: bool,
+        /// Allow only evidence-based processing proposals for explicit approval.
+        #[arg(long, conflicts_with = "read_only")]
+        proposal_only: bool,
     },
     Revoke {
         name: String,
     },
     /// Enable normal agent edits for 15 minutes.
-    Arm,
+    Arm {
+        /// Allow measured proposals only. Direct agent writes stay disabled.
+        #[arg(long)]
+        proposals_only: bool,
+    },
     Disarm,
     /// Create a private TLS server identity for a specific LAN address.
     Cert {
@@ -207,6 +223,13 @@ enum Action {
     Backup {
         #[arg(long, env = "XR_MIXER")]
         mixer: IpAddr,
+    },
+    /// Preview a hardware snapshot action. Keep all physical outputs isolated during use.
+    Snapshot {
+        #[arg(long, env = "XR_MIXER")]
+        mixer: IpAddr,
+        #[command(flatten)]
+        options: snapshots::Options,
     },
     /// Preview or install an ordered studio patch. Never run at startup.
     Setup {
@@ -275,7 +298,9 @@ async fn main() -> Result<()> {
     if let Action::Cert { ip } = cli.action {
         return server::cert(&home, ip);
     }
-    if let Action::Backup { mixer } | Action::Setup { mixer, .. } = cli.action {
+    if let Action::Backup { mixer } | Action::Setup { mixer, .. } | Action::Snapshot { mixer, .. } =
+        cli.action
+    {
         let app = App::new(
             Store::new(rusqlite::Connection::open_in_memory()?)?,
             Some(SocketAddr::new(mixer, 10024)),
@@ -283,6 +308,9 @@ async fn main() -> Result<()> {
         )?;
         app.ready().await?;
         return match cli.action {
+            Action::Snapshot { options, .. } => {
+                snapshots::run(&app, &home, SocketAddr::new(mixer, 10024), options).await
+            }
             Action::Setup { patch, apply, .. } => {
                 setup::install(app, &home, &patch, apply, SocketAddr::new(mixer, 10024)).await
             }
@@ -343,10 +371,20 @@ async fn main() -> Result<()> {
         }
         Action::Pair => println!("Local admin code: {}", db.pair()?),
         Action::Unpair => db.browsers_off()?,
-        Action::Agent { name, read_only } => {
+        Action::Agent {
+            name,
+            read_only,
+            proposal_only,
+        } => {
             let token = store::secret();
             db.issue(
-                if read_only { "viewer" } else { "agent" },
+                if read_only {
+                    "viewer"
+                } else if proposal_only {
+                    "advisor"
+                } else {
+                    "agent"
+                },
                 &name,
                 &token,
                 90 * 86400,
@@ -354,7 +392,7 @@ async fn main() -> Result<()> {
             println!("{token}");
         }
         Action::Revoke { name } => db.revoke(&name)?,
-        Action::Arm => db.arm(true)?,
+        Action::Arm { proposals_only } => db.set_arm(true, proposals_only)?,
         Action::Disarm => db.arm(false)?,
         _ => unreachable!(),
     }

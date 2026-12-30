@@ -3,6 +3,7 @@
   import { mixer,ui,command,notify,seq,pad,number,writable,type Values,type Value } from './mixer.svelte'
   import Param from './Param.svelte'
   import Sessions from './Sessions.svelte'
+  import Backup from './Backup.svelte'
   import Identity from './Identity.svelte'
   let title=$state('')
   let selected=$state('')
@@ -26,7 +27,7 @@
   }
   async function restore() {
     if (!confirm('Recall “'+selected+'”? This applies mix changes immediately.')) return
-    await command({action:'recall',name:selected,paths:included,confirm:true},'Recalled '+selected)
+    await command({action:'recall',name:selected,paths:included,confirm:true,target:scene,epoch:mixer.epoch,generation:mixer.generation},'Recalled '+selected)
   }
   async function remove() {
     if (!confirm('Delete “'+selected+'”?')) return
@@ -133,9 +134,10 @@
       {:else}<p>Current mix matches this scene.</p>{/if}
     </section>
   {/if}
+  {#if mixer.session.role==='admin'}<Backup {load}/>{/if}
   <details class="card">
     <summary>Hardware snapshots · {snapshots.length} named slots</summary>
-    <p>Renaming a snapshot updates the mixer immediately. Its saved mix and recall scope stay unchanged.</p>
+    <p>Renaming a snapshot updates the mixer immediately. Its saved mix and recall scope stay unchanged. Save, load and delete are separate offline maintenance operations in the host CLI.</p>
     {#each snapshots as snap (snap.slot)}
       <div class="row">
         <div class="line"><code>Slot {snap.slot}</code><h2>{snap.name}</h2></div>
@@ -159,15 +161,18 @@
   <h1>Agent access</h1>
   <section class="card">
     <div class="row">
-      <h2>{mixer.armed?'Agent writes enabled':'Read-only access'}</h2>
+      <h2>{mixer.armed?(mixer.proposals_only?'Proposals only':'Agent writes enabled'):'Read-only access'}</h2>
+      {#if !mixer.armed && mixer.reviewers.length}
+        <button class="primary" disabled={!writable()} onclick={()=>command({action:'arm',proposals_only:true})}>Allow proposals only · 15 min</button>
+      {/if}
       <button class={[{ danger: mixer.armed }]} disabled={ui.locked} onclick={()=>{
         if (mixer.armed || confirm('Allow authorized agents to edit the mix for 15 minutes?')) command({action:mixer.armed?'disarm':'arm'})
       }}>{mixer.armed?'Disarm':'Arm for 15 minutes'}</button>
     </div>
-    <p>Armed agents can adjust the mix directly. Guarded operations require approval here. Requests expire after two minutes.</p>
+    <p>Proposals only keeps direct agent writes disabled. Full arming lets operators adjust the mix directly. Advisors can only propose processing changes. Review the evidence before approving. Requests expire within two minutes.</p>
     {#each mixer.agents as agent}
       <div class="row">
-        <div class="line">{agent}<small>{mixer.viewers.includes(agent)?'Read only':'Operator'}</small></div>
+        <div class="line">{agent}<small>{mixer.viewers.includes(agent)?'Read only':mixer.reviewers.includes(agent)?'Proposal only':'Operator'}</small></div>
         <button disabled={ui.locked} onclick={()=>{
           if(confirm('Revoke access for '+agent+'?')) command({action:'revoke',name:agent})
         }}>Revoke</button>
@@ -178,6 +183,11 @@
     <h2>Pending requests</h2>
     {#each mixer.pending as req}
       <h3>{req.agent} · {req.changes.length} changes</h3>
+      {#if req.review}
+        <p>{req.review.check.evidence}</p>
+        <strong>{req.review.check.suggestion}</strong>
+        <p>{req.review.check.limitation}</p>
+      {/if}
       <div class="list">
         {#each req.changes as c}
           <div class="row"><code>{c.path}</code><code>{fmt(mixer.values[c.path])} → {fmt(c.value)}</code></div>
@@ -232,7 +242,7 @@
       </div>
       <h2>Automix groups</h2>
       <div class="line">
-        {#each ['X','Y'] as group}<Param path={'/config/amixenable/'+group} label={'Enable '+group} {warning}/>{/each}
+        {#each ['X','Y'] as group}<Param path={'/config/amixenable/'+group} label={'Enable '+group} {warning}/><Param path={'/config/amixlock/'+group} label={'Lock '+group} {warning}/>{/each}
       </div>
     </section>
   </div>

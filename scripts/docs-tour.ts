@@ -89,6 +89,15 @@ export const tour: {section:string, slug:string, title:string, summary:string, t
     ]
   },
   {
+    section:'Mixer', slug:'mix-history', title:'Mix history',
+    summary:'Open the history icon beside the lock to review the last 50 supported input edits in this tab. The preview shows what Undo or Redo will change.',
+    tips:[
+      'History covers input faders, mutes, pan, EQ, gates and compressors. Check each row for linked inputs before using Undo or Redo on the live mix.',
+      'If another operator changed a setting or link, the buttons stay disabled until the expected values match.',
+      'Clear history forgets the edits and leaves the mix unchanged. Reconnecting or recalling a scene also clears this history.'
+    ]
+  },
+  {
     section:'Mixer', slug:'mixer-phone', title:'Mixer on a phone',
     summary:'Swipe across the strips to reach more channels. The top row of icons opens the same views as the desktop console.',
     tips:[
@@ -143,6 +152,15 @@ export const tour: {section:string, slug:string, title:string, summary:string, t
     ]
   },
   {
+    section:'Channel', slug:'channel-processing', title:'A/B & presets',
+    summary:'Open A/B & presets on an input. Choose EQ, Gate, Compressor or All processing, then capture two versions to compare.',
+    tips:[
+      'Capture A, close the dialog, edit the strip and capture B. Choose Review A to inspect the differences. Apply processing changes the live mix.',
+      'Changing the input or scope, leaving Channel or reconnecting clears the captures.',
+      'Name and save a preset to reuse the current settings on other inputs in this browser. Review linked inputs before applying it. Input gain, sidechain sources, fader levels and routing stay unchanged.'
+    ]
+  },
+  {
     section:'Channel', slug:'channel-graphic-eq', title:'Graphic EQ',
     summary:'On a bus or Main LR, choose Graphic under Mode to adjust 31 fixed frequency bands from 20 Hz to 20 kHz.',
     tips:[
@@ -164,7 +182,18 @@ export const tour: {section:string, slug:string, title:string, summary:string, t
     tips:[
       'Choose an RTA source and a pre- or post-EQ tap. Other controllers share the source.',
       'Use Peak to inspect transients or RMS to follow sustained energy.',
-      'Adjust the display floor to reveal quieter signals. Freeze holds the plots on this screen until you select Resume.'
+      'Decay uses the mixer’s normalized scale. Adjust the display floor to reveal quieter signals. Freeze holds the plots locally until you resume or change the source, scale or analyzer settings.',
+      'View history opens Insights. Changing the shared analyzer selection starts a new spectrum measurement.'
+    ]
+  },
+  {
+    section:'Insights', slug:'insights', title:'Meter history and findings',
+    summary:'Choose the last 15, 30 or 60 seconds and inspect an input. Insights reads mixer telemetry without capturing audio or changing the mix.',
+    tips:[
+      'Check Meter coverage first. Stripes mark gaps and a dash means there is too little evidence. The dashed line shows the peak in the preceding window when available.',
+      'Compare peaks, dynamics reduction and gate activity over similar passages. A measured finding describes reported values. Inferred findings rely on indirect evidence.',
+      'The shared analyzer and channel detail replies omit source IDs. A persistent peak can be a sustained note. Listen before making EQ or compressor decisions.',
+      'Export report saves the current window as JSON with channel names. Compare report opens a previous export locally. Check the source and play the same material.'
     ]
   },
   {
@@ -186,6 +215,15 @@ export const tour: {section:string, slug:string, title:string, summary:string, t
     ]
   },
   {
+    section:'Routing', slug:'routing-signal-flow', title:'Signal flow',
+    summary:'Select an input or return to trace its configured paths through Main LR, buses and FX sends. The diagram also shows direct output patches.',
+    tips:[
+      'Read each row from left to right. Check the tap and send level or subgroup assignment, then the destination switch and output patch.',
+      'Patches remain visible when a send is off. Check DCA assignments, mute groups and master levels separately.',
+      'Unknown means the mixer has yet to report a setting. Even a complete path cannot confirm a cable or an audible signal.'
+    ]
+  },
+  {
     section:'Routing', slug:'routing-groups', title:'DCA and mute assignments',
     summary:'Use the matrix to see which input channels belong to each group. Each highlighted cell represents a membership.',
     tips:[
@@ -198,7 +236,7 @@ export const tour: {section:string, slug:string, title:string, summary:string, t
     summary:'Choose what you hear through the mixer’s headphones and how channel and bus solos are monitored.',
     tips:[
       'PFL listens before the fader. AFL follows the fader level.',
-      'Check Phones and Trim before changing sources. Dim temporarily lowers the listening level.',
+      'Check Phones and Trim before changing sources. Use Mono to check the monitor mix. Dim temporarily lowers the listening level by the selected amount.',
       'To give a musician control of a monitor mix, open Settings → Sessions.'
     ]
   },
@@ -206,10 +244,19 @@ export const tour: {section:string, slug:string, title:string, summary:string, t
     section:'Routing', slug:'routing-studio', title:'Stereo send builder',
     summary:'Build a stereo feed for a linked AUX 1–2 or 3–4 pair. Select inputs, returns or a blend, then set the source tap and send level.',
     tips:[
-      'Clear sends and Replace sends stay disabled until the buses are stereo linked. Check the pair in Channel → Config.',
+      'Link the two buses before applying sends. Check the pair in Channel → Config.',
       'Verify that the return guard matches the physical cables. XR Mix cannot detect unlisted feedback paths.',
-      'Replace sends clears the existing sends and subgroup assignments to that pair before applying your selection.',
-      'Check the output status first. Both Replace sends and Clear sends leave bus mutes and master levels unchanged.'
+      'Replace sends clears unselected sources on the pair. Clear sends removes all sends and subgroup assignments on that pair.',
+      'Check the output status first. Bus mutes and master levels stay unchanged.'
+    ]
+  },
+  {
+    section:'Routing', slug:'routing-update', title:'Update selected sends',
+    summary:'In Studio, select just the sources you want to adjust on a linked AUX pair. Update selected preserves the other sends in that monitor mix.',
+    tips:[
+      'Choose a default tap and send level. Set a different tap, level or pan on an individual row as needed. Linked inputs keep their pan settings.',
+      'Use defaults returns a row to the shared tap and level and keeps its existing pan.',
+      'Read the confirmation before applying the changes. Changing a tap briefly cuts that send and can remove a subgroup assignment.'
     ]
   },
   {
@@ -218,7 +265,8 @@ export const tour: {section:string, slug:string, title:string, summary:string, t
     tips:[
       'The shaded band marks −18 to −12 dBFS. Review weak signals, peaks near clipping and linked pairs that differ by at least 6 dB.',
       'Select an input to open its configuration. The check itself leaves gain, routing and mutes unchanged.',
-      'Reset returns to live tracking. If meter data drops out, restart the check once readings resume.'
+      'Reset returns to live tracking. If meter data drops out, restart the check once readings resume.',
+      'Review telemetry opens the latest rolling window in Insights and clears the held peaks. The host continues measuring while you review.'
     ]
   },
   {
@@ -236,7 +284,7 @@ export const tour: {section:string, slug:string, title:string, summary:string, t
     tips:[
       'Uncheck changes you want to skip. Confirming Recall applies the selected changes immediately and may also affect linked strips.',
       'Routing, headamps, stereo links, FX algorithms and recorder transport stay unchanged.',
-      'Use Export and Import to move XR Mix scenes as JSON files.',
+      'Use Export and Import to move scenes as JSON. Admins can use Backup and recovery to create a new scene without changing the mix.',
       'Expand Hardware snapshots to see which settings each snapshot recalls, if the mixer reports them. Renaming a slot updates its name on the mixer immediately.'
     ]
   },
@@ -253,8 +301,9 @@ export const tour: {section:string, slug:string, title:string, summary:string, t
     section:'Agents', slug:'agents', title:'Agent access',
     summary:'Admins can review MCP permissions, pending changes and recent activity. Agent writes start disarmed.',
     tips:[
-      'Choose Arm for 15 minutes to enable all agents with control permission. Read-only agents keep their existing access.',
-      'Review every change before approving a guarded request. Approval covers the whole request and pending requests expire after two minutes.',
+      'With an advisor configured, choose Allow proposals only to review suggestions while direct agent writes stay disabled.',
+      'Arm for 15 minutes allows agents with operator permissions to edit the mix directly. Advisors can only propose processing changes.',
+      'Review the evidence, limitations and every proposed change. Approval applies the whole request to the live mix. Pending requests expire within two minutes.',
       'Disarm stops further agent edits and clears pending requests. Changes already sent stay in place.'
     ]
   },
@@ -284,7 +333,7 @@ export const tour: {section:string, slug:string, title:string, summary:string, t
       'On a live host, pair the first local browser with the eight-digit code. Press P to issue a fresh code or H to hide it.',
       'Use 1 through 4 to review proposals, agents, activity and sessions. Tab cycles through the views.',
       'In Sessions, use the arrows to select a browser or invitation. Press V and then Enter to revoke it.',
-      'X disarms all agents immediately. Browser controls and changes already sent remain in effect.'
+      'Y allows proposals only. W also allows operators to write directly. X disarms all agents immediately. Browser controls and changes already sent remain in effect.'
     ]
   },
   {

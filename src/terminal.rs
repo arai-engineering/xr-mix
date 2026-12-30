@@ -236,13 +236,21 @@ impl Supervisor {
             BackTab => self.tab = (self.tab + self.tabs() - 1) % self.tabs(),
             Char(c @ '1'..='3') => self.tab = (c as u8 - b'1') as usize,
             Char('4') if self.sessions.is_some() => self.tab = 3,
-            Char('w') => {
+            Char('w' | 'y') => {
                 anyhow::ensure!(
                     !self.busy && !s.armed,
                     "Disarm first to start a new session"
                 );
                 anyhow::ensure!(s.connected, "Mixer is offline");
-                self.ask("Allow all control agents to edit the mix for 15 minutes? Routine edits apply immediately.".to_owned(),json!({"action":"arm"}));
+                if k == Char('y') {
+                    self.ask(
+                        "Allow proposals for 15 minutes? Direct agent edits stay disabled."
+                            .to_owned(),
+                        json!({"action":"arm","proposals_only":true}),
+                    );
+                } else {
+                    self.ask("Allow all control agents to edit the mix for 15 minutes? Routine edits apply immediately.".to_owned(),json!({"action":"arm"}));
+                }
             }
             Char('a' | 'r') if self.tab == 0 && !self.busy => {
                 let Some(p) = s.pending.get(self.request) else {
@@ -357,8 +365,10 @@ async fn execute(app: App, body: serde_json::Value) -> Result<String> {
         }
         .into());
     }
+    let proposals_only = body["proposals_only"] == true;
     let result = app.command(None, body).await?;
     Ok(match action.as_str() {
+        "arm" if proposals_only => "Proposals only for 15 minutes".into(),
         "arm" => "Agent control enabled for 15 minutes".into(),
         "disarm" => "Disarmed. Pending requests cleared. Sent changes remain in place.".into(),
         "revoke" => "Agent access revoked".into(),
@@ -682,6 +692,23 @@ mod tests {
             )
             .await;
         assert!(old.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proposal_mode_requires_confirmation_and_preserves_operator_lockout() -> Result<()> {
+        let app = crate::test_app().await;
+        app.db.issue("agent", "operator", "token", 300)?;
+        let mut ui = Supervisor::default();
+        let state = app.state.read().await;
+        assert!(ui.input(KeyCode::Char('y'), &state, 6)?.is_none());
+        assert!(!app.db.armed());
+        let request = ui.input(KeyCode::Enter, &state, 6)?.unwrap();
+        drop(state);
+        assert_eq!(request["proposals_only"], true);
+        app.command(None, request).await?;
+        assert!(app.state.read().await.proposals_only);
+        assert!(app.db.permit("operator").is_err());
         Ok(())
     }
 
