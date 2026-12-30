@@ -219,19 +219,33 @@ fn permissions(frame: &mut Frame, row: Rect, d: &Dashboard<'_>, now: i64) {
     let remaining = d.state.arm_until.saturating_sub(now);
     let armed = d.state.armed && remaining > 0;
     let status = if armed {
-        format!(" ARMED {} ", countdown(remaining as u64))
-            .fg(BG)
-            .bg(AMBER)
+        format!(
+            " {} {} ",
+            if d.state.proposals_only {
+                "REVIEW"
+            } else {
+                "ARMED"
+            },
+            countdown(remaining as u64)
+        )
+        .fg(BG)
+        .bg(AMBER)
     } else {
         " DISARMED ".fg(BG).bg(TEAL)
     };
     let mut line = Line::from(vec![" MCP ".fg(TEXT).bold(), status.bold()]);
     if row.width >= 56 {
-        let count = d.state.access.iter().filter(|a| !a.read_only).count();
+        let count = d
+            .state
+            .access
+            .iter()
+            .filter(|a| !a.read_only && !a.proposal_only)
+            .count();
         line.push_span(
             format!(
-                "  {count} control · {} read-only",
-                d.state.access.len() - count
+                "  {count} control · {} review · {} read",
+                d.state.reviewers.len(),
+                d.state.viewers.len()
             )
             .fg(DIM),
         );
@@ -356,7 +370,24 @@ fn approvals(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
         &title,
         format!(" {} left ", countdown(ttl)).fg(if ttl <= 30 { RED } else { AMBER }),
     );
-    let [summary, changes] = Layout::vertical([Length(1), Fill(1)]).areas(inner);
+    let [summary, evidence, changes] = Layout::vertical([
+        Length(1),
+        Length(if proposal.review.is_some() { 6 } else { 0 }),
+        Fill(1),
+    ])
+    .areas(inner);
+    if let Some(review) = &proposal.review {
+        let c = &review.check;
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(c.evidence.as_str().fg(TEXT)),
+                Line::from(c.suggestion.as_str().fg(TEAL)),
+                Line::from(c.limitation.as_str().fg(AMBER)),
+            ])
+            .wrap(Wrap { trim: true }),
+            evidence,
+        );
+    }
     let stale = !proposal.current(s);
     let mut source = Line::default();
     if stale {
@@ -449,7 +480,13 @@ fn agents(frame: &mut Frame, area: Rect, d: &Dashboard<'_>, now: i64) {
     let mut rows = table.rows();
     for (index, a) in agents.iter().enumerate().skip(start).take(visible) {
         let selected = index == d.view.agent;
-        let role = if a.read_only { "Read-only" } else { "Control" };
+        let role = if a.read_only {
+            "Read-only"
+        } else if a.proposal_only {
+            "Propose"
+        } else {
+            "Control"
+        };
         let ttl = a.expires.saturating_sub(now);
         let expiry = if ttl > 0 {
             relative(ttl)
@@ -648,7 +685,7 @@ fn help(frame: &mut Frame, area: Rect, d: &Dashboard<'_>) {
         _ => views,
     };
     frame.render_widget(Line::from(action.fg(TEAL)).centered(), actions);
-    let mut shortcuts = String::from("W Arm 15m   Q Quit");
+    let mut shortcuts = String::from("Y Proposals  W Arm 15m  Q Quit");
     if d.demo_token.is_some() {
         shortcuts.push_str(if d.hidden {
             "   H Show token"

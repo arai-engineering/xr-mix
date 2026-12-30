@@ -22,6 +22,7 @@ const icons: Record<string,string> = {
   Mixer:'M5 3v6m0 4v8M2 9h6m4-6v10m0 4v4m-3-8h6m4-10v4m0 4v10m-3-14h6',
   Channel:'M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4',
   Analyzer:'M4 20v-6m5 6V5m6 15V9m5 11V3',
+  Insights:'M3 19V5m0 14h18M6 14l4-5 4 3 6-7m-5 0h5v5',
   Routing:'M7 6h10a3 3 0 0 1 0 6H7a3 3 0 0 0 0 6h10M7 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0m14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
   Effects:'M3 4h18v7H3zM3 14h18v6H3zM6 7.5h2M6 17h2m9-9.5h.2M17 17h.2',
   Scenes:'M4 3h12l4 4v14H4zM8 3v6h7V3M8 21v-7h8v7',

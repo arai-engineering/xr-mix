@@ -4,6 +4,7 @@
   import Param from './Param.svelte'
   import Control from './Control.svelte'
   import Studio from './Studio.svelte'
+  import SignalFlow from './SignalFlow.svelte'
   let tab=$state('Inputs')
   const warning='Repatch this signal? Check all connected equipment and monitor levels first.'
   let locked=$derived(Boolean(mixer.profile?.loops?.length))
@@ -13,7 +14,7 @@
 <div class="row">
   <h1>Routing</h1>
   <div class="line">
-    {#each ['Inputs','Outputs','Groups','Monitor','Studio'] as key}
+    {#each ['Inputs','Outputs','Signal flow','Groups','Monitor','Studio'] as key}
       <button class={[{ enabled: key===tab }]} onclick={()=>tab=key}>{key}</button>
     {/each}
   </div>
@@ -28,6 +29,8 @@
 {/if}
 {#if tab==='Studio'}
   <Studio/>
+{:else if tab==='Signal flow'}
+  <SignalFlow {taps}/>
 {:else if tab==='Inputs' || tab==='Groups'}
   {const groups = $derived(tab==='Groups')}
   <section class="card">
@@ -82,8 +85,11 @@
       <Control label="Phones level" caption="Phones" path="/config/solo/level" {warning} format={n=>signed(db(n))+' dB'}/>
       <Control label="Source trim" caption="Trim" path="/config/solo/sourcetrim" {warning} format={n=>signed(n*30-18)+' dB'}/>
       <Param label="Mute phones" path="/config/solo/mute" {warning}/>
+      <Param label="Mono" path="/config/solo/mono" {warning}/>
       <Param label="Dim" path="/config/solo/dim" {warning}/>
+      <Control label="Dim attenuation" caption="Dim amount" path="/config/solo/dimatt" {warning}/>
     </div>
+    <small>Mono checks the monitor mix. Dim amount uses the mixer’s normalized scale.</small>
   </section>
 {/if}
 

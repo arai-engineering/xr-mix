@@ -107,9 +107,9 @@ async fn socket(mut socket: WebSocket, app: App, user: BrowserSession) {
         }
         let mut frame = json!({"meters":s.meters});
         let meta = if user.role == "admin" {
-            json!({"connected":s.connected,"armed":s.armed,"model":s.model,"firmware":s.firmware,"agents":s.agents,"viewers":s.viewers,"scenes":s.scenes,"pending":s.pending,"activity":s.activity})
+            json!({"epoch":s.epoch,"generation":s.telemetry.generation(),"connected":s.connected,"armed":s.armed,"proposals_only":s.proposals_only,"model":s.model,"firmware":s.firmware,"agents":s.agents,"viewers":s.viewers,"reviewers":s.reviewers,"scenes":s.scenes,"pending":s.pending,"activity":s.activity})
         } else {
-            json!({"connected":s.connected,"model":s.model,"firmware":s.firmware,"scenes":s.scenes})
+            json!({"epoch":s.epoch,"generation":s.telemetry.generation(),"connected":s.connected,"model":s.model,"firmware":s.firmware,"scenes":s.scenes})
         };
         if meta != last_meta {
             frame
@@ -266,14 +266,35 @@ async fn state(
     if user.role != "admin" {
         snapshot.agents.clear();
         snapshot.viewers.clear();
+        snapshot.reviewers.clear();
         snapshot.pending.clear();
         snapshot.activity.clear();
         snapshot.armed = false;
+        snapshot.proposals_only = false;
     }
     let mut value = json!(snapshot);
+    value["generation"] = json!(snapshot.telemetry.generation());
     value["session"] = json!(user);
     value["version"] = json!(crate::VERSION);
     Json(value)
+}
+
+async fn analysis(
+    AxumState(web): AxumState<Web>,
+    Extension(user): Extension<BrowserSession>,
+    axum::extract::Query(query): axum::extract::Query<crate::advisor::Window>,
+) -> Response {
+    if user.role == "monitor" {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Monitor sessions cannot inspect the full mixer",
+        );
+    }
+    let Ok(seconds) = query.seconds() else {
+        return error(StatusCode::BAD_REQUEST, "Choose 15, 30 or 60 seconds");
+    };
+    let snapshot = web.app.state.read().await.clone();
+    Json(crate::advisor::report(&snapshot, seconds).0).into_response()
 }
 
 async fn command(
@@ -480,6 +501,7 @@ fn router_for(
             .route("/api/sessions", get(sessions).post(invite))
             .route("/api/sessions/{id}", delete(revoke))
             .route("/api/state", get(state))
+            .route("/api/analysis", get(analysis))
             .route("/api/command", post(command))
             .route("/ws", get(upgrade))
             .fallback(get(files))
@@ -575,10 +597,19 @@ pub async fn serve(
                         serde_json::to_string(&terminal.state.blocking_read().pending).unwrap()
                     );
                 } else if matches!(action, "approve" | "reject" | "arm" | "disarm") {
-                    let body = json!({"action":action,"id":args.next(),"confirm":true});
+                    let arg = args.next();
+                    if action == "arm"
+                        && (arg.is_some_and(|x| x != "--proposals-only") || args.next().is_some())
+                    {
+                        println!("Use arm --proposals-only or arm");
+                        continue;
+                    }
+                    let body = json!({"action":action,"id":arg,"confirm":true,"proposals_only":arg==Some("--proposals-only")});
                     println!("{:?}", runtime.block_on(terminal.command(None, body)));
                 } else {
-                    println!("pending | approve ID | reject ID | arm | disarm");
+                    println!(
+                        "pending | approve ID | reject ID | arm --proposals-only | arm | disarm"
+                    );
                 }
             }
         });
@@ -755,6 +786,41 @@ mod tests {
             ))
             .await?;
         assert_eq!(result.status(), 403);
+        let analysis = |addr: SocketAddr, session: &str, seconds| {
+            Request::get(format!("/api/analysis?seconds={seconds}"))
+                .header(header::HOST, addr.to_string())
+                .header(header::COOKIE, session)
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            remote
+                .clone()
+                .oneshot(analysis(lan, "", 15))
+                .await?
+                .status(),
+            401
+        );
+        assert_eq!(
+            remote
+                .clone()
+                .oneshot(analysis(lan, &guest, 15))
+                .await?
+                .status(),
+            403
+        );
+        assert_eq!(
+            host.clone()
+                .oneshot(analysis(local, &admin, 12))
+                .await?
+                .status(),
+            400
+        );
+        let result = host.clone().oneshot(analysis(local, &admin, 30)).await?;
+        assert_eq!(result.status(), 200);
+        let report: Value = serde_json::from_slice(&to_bytes(result.into_body(), 65536).await?)?;
+        assert_eq!(report["seconds"], 30);
+        assert!(report.get("report_id").is_none());
         let req = Request::get("/api/sessions")
             .header(header::HOST, local.to_string())
             .header(header::COOKIE, &admin)

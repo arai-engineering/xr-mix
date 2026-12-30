@@ -108,7 +108,8 @@ The terminal is the local MCP supervisor. It shows the mixer connection, local a
 | **3** | Inspect recent activity, including successful, pending and failed MCP tools |
 | **4** | Review sessions and pending invitations. Select with **↑/↓**, press **V**, then **Enter** to revoke one browser or cancel one invitation |
 | **Tab** | Cycle views. Use **Page Up/Down** or **Home/End** to navigate long lists |
-| **W** | Arm all control-capable agents for 15 minutes |
+| **Y** | Allow measured advisor proposals for 15 minutes while keeping direct agent edits disabled |
+| **W** | Enable full agent control for 15 minutes. Operators can make routine edits immediately |
 | **Enter** or **Esc** | Confirm or cancel arming, approval, rejection or revocation |
 | **P** | Issue a fresh local admin code. Guest invitations stay valid |
 | **H** | Hide or reveal the current code or temporary demo token |
@@ -127,10 +128,12 @@ The server checks the model, subscribes to changes, reads current settings and r
 
 - **Mixer** has input banks, DCA and mute groups, buses, FX sends and returns, USB playback and custom layers. Click a fader reading for numeric dB entry. Drag vertically, use arrow keys or hold Shift for fine adjustment. Tapping the track does not jump to a new level.
 - **Channel** shows the processing tabs available for the selected strip. Use Left and Right on the tab bar to move between Config, Gate, EQ, Comp and Sends. Config includes gain, low cut, polarity, stereo links and inserts. Check connected equipment before enabling phantom power.
+- **A/B & presets** in Channel compares EQ, gate, compressor or all three on an input. Inspect the diff before applying. Presets stay in this browser. **Mix history** tracks up to 50 eligible input edits in this tab, including browser approvals of listening checks. Undo and redo write to the mixer and require matching live values and stereo links.
+- **[Insights](docs/insights.md)** shows 15, 30 or 60 seconds of meter history, coverage, changes since the previous window and evidence for each finding. Export a report or use one as a local baseline. Viewing Insights never changes the shared analyzer selection.
 - **Analyzer** shows the mixer's shared 100-band RTA and a rolling waterfall. Selecting a source affects other controllers. EQ response plots are estimates.
-- **Routing → Studio** builds a stereo send from multiple instruments or returns and offers a [15-second input soundcheck](docs/studio.md#check-input-levels) for weak signals, clipping and uneven stereo pairs. The bus mute and master level remain unchanged. Review [external return protection](docs/studio.md) before connecting a sampler or external effects.
+- **Routing → Signal flow** traces a strip through groups, sends, buses and output assignments. **Studio** builds a stereo send with individual taps, levels and mono pan. Update just the selected sources or replace the mix. Studio also offers a [15-second input soundcheck](docs/studio.md#check-input-levels) for weak signals, clipping and uneven stereo pairs. The bus mute and master level remain unchanged. Review [external return protection](docs/studio.md) before connecting a sampler or external effects.
 - **[Effects](docs/effects.md)** covers all 61 algorithms in the selector. Choose a slot to edit its controls, sends, returns and insert routing. Select a numeric readout for precise entry. Controls depend on the mixer’s reported parameters and firmware.
-- **Scenes** stores mixes on the host. Compare changes, select individual parameters, recall, and import or export JSON. Existing hardware snapshots expose names and recall scopes. Renaming is immediate. Use the manufacturer's editor to save, load or delete hardware slots.
+- **Scenes** stores mixes on the host. Compare changes, select individual parameters, recall, and import or export JSON. Existing hardware snapshots expose names and recall scopes. Renaming is immediate. Admins can [recover a backup](docs/studio.md#backup-and-recovery) into a new local scene. Hardware slot operations have a separate [experimental CLI](docs/studio.md#hardware-snapshots).
 - **USB** controls the mixer's stereo recorder and player when storage is present. Wi-Fi carries levels and settings. It cannot deliver audio samples for DAW recording.
 - **Agents** lets the host admin manage authorization, pending approvals and recent activity. Locking a browser disables its controls only.
 
@@ -182,7 +185,7 @@ Use **Revoke** or **Cancel** next to one name in Settings, or press **4** in the
 
 ### MCP
 
-The default service includes MCP over Streamable HTTP at `/mcp`. Use `serve --mcp-only` for terminal supervision without the browser or add `--no-tui` for plain text. Issue a revocable token with `xr-mix agent studio` or an inspection-only token with `xr-mix agent observer --read-only`. Live control starts disarmed. See the [tool catalog and connection guide](docs/mcp.md).
+The default service includes MCP over Streamable HTTP at `/mcp`. Use `serve --mcp-only` for terminal supervision without the browser or add `--no-tui` for plain text. Start with `xr-mix agent observer --read-only` for telemetry explanations. For supervised listening checks, use `xr-mix agent listener --proposal-only` and **Y**. Direct operator tokens (`xr-mix agent studio`) can change the mix when fully armed. Live control starts disarmed. See the [tool catalog and connection guide](docs/mcp.md).
 
 ## Development
 
