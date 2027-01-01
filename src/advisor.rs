@@ -1,6 +1,6 @@
 //! The model can select a measured listening check. It cannot supply an OSC
 //! address or value, invent evidence, or give itself permission to apply it.
-use crate::{Agent, App, Change, State, Values, store, telemetry};
+use crate::{Agent, App, Change, State, Values, params, store, telemetry};
 use anyhow::{Context, Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -105,8 +105,8 @@ impl Review {
                 keys.extend([format!("/dca/{n}/on"), format!("/dca/{n}/fader")]);
             }
         }
-        let source = int("config/insrc")? + 1;
-        keys.push(format!("/headamp/{source:02}/gain"));
+        let input = params::input_socket(v, &base).context("Signal patch unavailable")?;
+        keys.push(format!("/headamp/{:02}/gain", params::headamp(input)));
         if self.check.peak_bin.is_some() {
             let band = self
                 .check

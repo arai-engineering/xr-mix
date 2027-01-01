@@ -74,4 +74,12 @@ Both `serve` and `serve --mcp-only` open the supervisor in an interactive termin
 | Batch edits | `validate_changes` and `apply_changes` share a schema, e.g. `{"changes":[{"path":"/ch/01/mix/pan","value":0.5}]}`. Use raw values as reported by `get_channel`. Validation checks a point in time. A batch can partially complete if communication fails. Re-read state before retrying. |
 | Local scenes | `save_scene` and `recall_scene` take `{"name":"Rehearsal"}`. These work with local mix settings and leave hardware snapshot slots alone. |
 
+### XR16 and XR16W input gain
+
+Read `get_channel` after patching and use the gain path in its `preamp` object. The strip number can differ from the physical socket. Inputs 1–8 use mic preamps 01–08. Line inputs 9–16 use digital trims 17–24. The mixer can echo values for unused mic preamp slots 09–16, so XR Mix rejects those addresses. Update any saved commands that referenced them.
+
+For example, socket 9 uses `/headamp/17/gain`. Line trim spans −12 to +20 dB in 0.5 dB steps. Convert dB to a raw value with `(dB + 12) / 32`. Unity is `0.375`. Gain changes need operator approval. Check the returned values and the meters on both sides of a stereo pair.
+
+Check `/config/linkcfg/preamp` and the channel links in `get_routing` before adjusting a single side. With preamp linking enabled, a trim change can affect both sides. Enabling it again can copy the left trim to the right. This setting affects all linked pairs and is separate from fader and mute linking.
+
 Use `tools/list` for complete argument schemas. Restrict agent access to the MCP endpoint. An agent with independent access to the host shell or the mixer’s UDP port could bypass the console’s controls.

@@ -12,6 +12,47 @@ async function set(page:Page,patch:Record<string,number>){
   expect(res.ok()).toBe(true)
 }
 
+test('Channel configuration warns about linked XR16 line trims even through another strip',async({page})=>{
+  const source='/ch/01/config/insrc'
+  const trim='/headamp/17/gain'
+  const right='/headamp/18/gain'
+  const link='/config/linkcfg/preamp'
+  const initial=await values(page)
+  await start(page)
+  await button(page,'EQ for Kick').click()
+  await page.getByRole('tab',{name:'Config'}).click()
+  await expect(page.getByRole('slider',{name:'Gain',exact:true})).toBeEnabled()
+  await expect(button(page,'+48 V')).toBeVisible()
+  try{
+    await set(page,{[source]:8,[link]:1,[trim]:.375})
+    await expect(page.getByRole('heading',{name:'Input 9',exact:true})).toBeVisible()
+    await expect(button(page,'+48 V')).toHaveCount(0)
+    const control=page.getByRole('slider',{name:'Line trim'})
+    await expect(control).toHaveAttribute('aria-valuetext','0.0 dB')
+    const notice=page.getByText(/Preamp linking may also change/)
+    await expect(notice).toBeVisible()
+    let warning=''
+    page.once('dialog',d=>{warning=d.message();return d.accept()})
+    await control.press('ArrowDown')
+    expect(warning).toContain('Preamp linking')
+    await expect(control).toHaveAttribute('aria-valuetext','-0.5 dB')
+    const after=await values(page)
+    expect(after[trim]).toBe(23/64)
+    expect(after[right]).toBe(23/64)
+    await set(page,{[link]:0})
+    await expect(notice).toHaveCount(0)
+    await page.getByLabel('Selected strip').selectOption('/ch/09')
+    await expect(control).toHaveAttribute('aria-valuetext','-0.5 dB')
+    page.once('dialog',d=>d.accept())
+    await control.press('ArrowDown')
+    await expect(control).toHaveAttribute('aria-valuetext','-1.0 dB')
+    expect((await values(page))[right]).toBe(23/64)
+  }finally{
+    await set(page,{[link]:0,[source]:initial[source],[trim]:initial[trim],[right]:initial[right]})
+    await set(page,{[link]:initial[link]})
+  }
+})
+
 test('Phone layout · history covers linked input readback and blocks another operator’s change',async({page})=>{
   await start(page)
   const left='/ch/05/mix/on'
