@@ -1,0 +1,15 @@
+# Use the console's existing connection. Provision the viewer with scripts/setup-mcp.sh.
+[mcp_servers.xr_mix]
+url = "http://127.0.0.1:8787/mcp"
+http_headers_helper = 'cat "$(git rev-parse --show-toplevel)/.local/mcp-headers.json"'
+enabled_tools = [
+    "get_mixer_state",
+    "get_channel",
+    "get_routing",
+    "trace_signal",
+    "get_meter_summary",
+    "get_spectrum",
+    "get_mix_report",
+    "diagnose_mix",
+    "validate_changes",
+]
