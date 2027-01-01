@@ -612,6 +612,9 @@ impl<'a> Live<'a> {
 }
 
 fn refresh_prefixes(path: &str) -> Option<Vec<String>> {
+    if path == "/config/linkcfg/preamp" {
+        return Some(vec!["/headamp/".into()]);
+    }
     if path.starts_with("/fx/")
         && let Some(base) = path.strip_suffix("/type")
     {
@@ -818,11 +821,38 @@ fn demo_values() -> Values {
     values
 }
 
+// Stereo links belong to strips. Resolve their patched physical inputs
+// before looking for a trim partner, including shared or repatched inputs.
+fn line_trim_pairs(values: &Values) -> impl Iterator<Item = [String; 2]> + '_ {
+    (1..=16).step_by(2).filter_map(|left| {
+        let right = left + 1;
+        if values.get(&format!("/config/chlink/{left}-{right}"))? != 1 {
+            return None;
+        }
+        let trim = |ch| {
+            let socket = params::input_socket(values, &format!("/ch/{ch:02}"))?;
+            (socket > 8).then(|| format!("/headamp/{:02}/gain", params::headamp(socket)))
+        };
+        let pair = [trim(left)?, trim(right)?];
+        (pair[0] != pair[1] && pair.iter().all(|p| values.contains_key(p))).then_some(pair)
+    })
+}
+
 /// Other parameters the console can affect implicitly. Used both to
 /// validate possible feedback paths and to refresh real mixer state.
 pub(crate) fn linked_paths(path: &str, values: &Values) -> Vec<String> {
     let mut peers = Vec::new();
     let enabled = |key: &str| values.get(key).is_some_and(|v| v == 1);
+    if path.starts_with("/headamp/") && enabled("/config/linkcfg/preamp") {
+        for pair in line_trim_pairs(values) {
+            if let Some(i) = pair.iter().position(|p| p == path)
+                && !peers.contains(&pair[1 - i])
+            {
+                peers.push(pair[1 - i].clone());
+            }
+        }
+        return peers;
+    }
     let sibling = |group: &str, number: usize| {
         let first = (number - 1) / 2 * 2 + 1;
         enabled(&format!("/config/{group}link/{first}-{}", first + 1))
@@ -869,6 +899,11 @@ pub(crate) fn linked_paths(path: &str, values: &Values) -> Vec<String> {
 
 fn demo_apply(values: &mut Values, change: Change) {
     let Change { path, mut value } = change;
+    if path == "/config/linkcfg/preamp" && value == 1 && values.get(&path) == Some(&json!(0)) {
+        for [left, right] in line_trim_pairs(values).collect::<Vec<_>>() {
+            values.insert(right, values[&left].clone());
+        }
+    }
     if path.starts_with("/fx/")
         && let Some(slot) = path.strip_suffix("/type")
     {
@@ -1221,6 +1256,7 @@ mod tests {
             ..Default::default()
         };
         s.values.insert("/ch/01/config/insrc".into(), json!(8));
+        demo_apply(&mut s.values, set("/config/linkcfg/preamp", json!(0)));
         demo_levels(&mut s, 1.0);
         let before = s.meters["1"].clone();
         demo_apply(&mut s.values, set("/headamp/17/gain", json!(0.140625)));
@@ -1233,6 +1269,26 @@ mod tests {
             };
             assert!((s.meters["1"][i] - expected).abs() < 0.0001);
         }
+    }
+
+    #[test]
+    fn line_trim_link_follows_the_patched_pair_and_relinks_from_the_left() {
+        let mut v = demo_values();
+        let left = "/headamp/17/gain";
+        let right = "/headamp/18/gain";
+        assert_eq!(linked_paths(left, &v), [right]);
+        assert_eq!(linked_paths(right, &v), [left]);
+        demo_apply(&mut v, set(left, json!(0.140625)));
+        assert_eq!(v[right], 0.140625);
+        demo_apply(&mut v, set("/config/linkcfg/preamp", json!(0)));
+        demo_apply(&mut v, set(right, json!(0.375)));
+        assert_eq!(v[left], 0.140625);
+        assert_eq!(v[right], 0.375);
+        demo_apply(&mut v, set("/config/linkcfg/preamp", json!(1)));
+        assert_eq!(v[right], 0.140625);
+        v.insert("/ch/10/config/insrc".into(), json!(11));
+        assert_eq!(linked_paths(left, &v), ["/headamp/20/gain"]);
+        assert!(linked_paths(right, &v).is_empty());
     }
 
     #[test]

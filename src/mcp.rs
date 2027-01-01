@@ -497,7 +497,7 @@ fn routing(state: &State, target: Option<&str>) -> Value {
         "connected":state.connected,
         "sources":sources,
         "masters":masters,
-        "links_and_groups":select(v,&["/config/chlink/","/config/buslink/","/config/mute/"]),
+        "links_and_groups":select(v,&["/config/chlink/","/config/buslink/","/config/linkcfg/","/config/mute/"]),
         "outputs":select(v,&["/routing/","/config/solo/"]),
         "forbidden_return_bus_pairs":state.profile.as_ref().map(|p|&p.loops),
         "legend":"db -90 is off. Taps 0 input, 1 pre-EQ, 2 post-EQ, 3 pre-fader, 4 post-fader, 5 subgroup. Assignment reflects the send level or subgroup switch before mutes. Output src 26–31 represents bus 1–6. Unreported values are unknown."
@@ -852,6 +852,11 @@ mod tests {
 
         app.db.arm(true).unwrap();
         let trim = json!({"changes":[{"path":"/headamp/17/gain","value":0.140625}]});
+        let routes = call(&api, "get_routing", json!({})).await;
+        assert_eq!(
+            routes["structuredContent"]["links_and_groups"]["/config/linkcfg/preamp"],
+            1
+        );
         let validation = call(&api, "validate_changes", trim.clone()).await;
         assert_eq!(validation["structuredContent"]["requires_approval"], true);
         let proposal = call(&api, "apply_changes", trim).await;
@@ -861,6 +866,7 @@ mod tests {
             .await
             .unwrap();
         let result = call(&api, "get_channel", json!({"channel":9})).await;
+        assert_eq!(app.state.read().await.values["/headamp/18/gain"], 0.140625);
         assert_eq!(
             result["structuredContent"]["preamp"]["/headamp/17/gain"],
             0.140625

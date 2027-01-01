@@ -16,6 +16,12 @@
   let lineInput=$derived(input>8)
   // XR16 line inputs 9–16 use digital trims 17–24, even after repatching.
   let head=$derived('/headamp/'+pad(lineInput?input+8:input))
+  // The same input can also feed a linked pair elsewhere on the console.
+  let linkedTrim=$derived(lineInput && number('/config/linkcfg/preamp')===1 && channels.some((strip,i)=>{
+    const first=i-i%2+1
+    return number(strip+'/config/insrc',-1)===input-1 && number('/config/chlink/'+first+'-'+(first+1))===1
+  }))
+  const linkNotice='Preamp linking may also change the trim on the paired input.'
   let band=$state(1)
   let activeBand=$derived(Math.min(output?6:4,band))
   let bandPath=$derived(id+'/eq/'+activeBand+'/')
@@ -145,7 +151,7 @@
                 {#if lineInput}
                   <Control path={head+'/gain'} label="Line trim" caption="Line trim" steps={65}
                     format={n=>signed(n*32-12)+' dB'}
-                    warning={'Change line trim on input '+input+'? This affects every channel using this input.'}/>
+                    warning={'Change line trim on input '+input+'? This affects every channel using this input.'+(linkedTrim?' '+linkNotice:'')}/>
                 {:else}
                   <Control path={head+'/gain'} label="Gain" caption="Gain"
                     warning="Change hardware input gain? This affects every channel using this preamp."/>
@@ -161,6 +167,7 @@
           </div>
           {#if lineInput}
             <p>Digital trim adjusts the line input from −12 to +20 dB in 0.5 dB steps.</p>
+            {#if linkedTrim}<p><strong>{linkNotice}</strong></p>{/if}
           {:else if input}
             <p>Gain is the normalized hardware control. Phantom power requires muted main, aux and monitor outputs.</p>
           {/if}
