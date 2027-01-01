@@ -185,6 +185,8 @@ Use **Revoke** or **Cancel** next to one name in Settings, or press **4** in the
 
 ### MCP
 
+To inspect your local console from this checkout in Codex, follow the [read-only project setup](docs/mcp.md#codex-project-setup).
+
 The default service includes MCP over Streamable HTTP at `/mcp`. Use `serve --mcp-only` for terminal supervision without the browser or add `--no-tui` for plain text. Start with `xr-mix agent observer --read-only` for telemetry explanations. For supervised listening checks, use `xr-mix agent listener --proposal-only` and **Y**. Direct operator tokens (`xr-mix agent studio`) can change the mix when fully armed. Live control starts disarmed. See the [tool catalog and connection guide](docs/mcp.md).
 
 ## Development

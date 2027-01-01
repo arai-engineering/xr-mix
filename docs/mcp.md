@@ -19,6 +19,16 @@ curl --fail-with-body http://127.0.0.1:8787/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_mixer_state","arguments":{}}}'
 ```
 
+## Codex project setup
+
+The [project configuration](../.codex/config.toml) connects to the live console on `127.0.0.1:8787`. It uses a read-only credential and allows only inspection and validation tools. Use a trusted checkout on macOS or Linux with a [Codex client](https://developers.openai.com/codex/mcp/) that supports `http_headers_helper`.
+
+1. Build the release executable with `bun scripts/build.ts` if needed. Run `./scripts/setup-mcp.sh` from the repository root. This creates the `project-viewer` credential in `.local`. Repeating setup keeps the existing token.
+2. Keep one live console running with the same home. Use **XR Mix.command** on macOS or `./target/release/xr-mix --home .local serve` with your usual mixer and profile options. Demo mode has separate credentials.
+3. Open a new Codex session in this project. Ask it to call `xr_mix` → `get_mixer_state` and check for `token_role: viewer`, `demo: false` and `connected: true`. Browser pairing uses a separate code.
+
+The helper reads `.local/mcp-headers.json`, an owner-only file ignored by Git. Keep it private. After 90 days, run `./scripts/setup-mcp.sh --rotate` and reconnect. To revoke access, use `./target/release/xr-mix --home .local revoke project-viewer`. The setup script never starts the mixer, arms writes or applies a scene.
+
 ## Telemetry and listening checks
 
 An existing MCP client can explain [Insights](insights.md). XR Mix computes the findings locally with fixed rules. It does not host a language model. A connected client can receive channel names and settings, so use a client you trust. For a read-only session leave the server disarmed. Try this prompt.
