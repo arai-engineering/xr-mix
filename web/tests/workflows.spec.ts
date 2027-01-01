@@ -12,6 +12,35 @@ async function set(page:Page,patch:Record<string,number>){
   expect(res.ok()).toBe(true)
 }
 
+test('Channel configuration follows the patched XR16 line trim and leaves its stereo partner alone',async({page})=>{
+  const source='/ch/01/config/insrc'
+  const trim='/headamp/17/gain'
+  const right='/headamp/18/gain'
+  const initial=await values(page)
+  await start(page)
+  await button(page,'EQ for Kick').click()
+  await page.getByRole('tab',{name:'Config'}).click()
+  await expect(page.getByRole('slider',{name:'Gain',exact:true})).toBeEnabled()
+  await expect(button(page,'+48 V')).toBeVisible()
+  try{
+    await set(page,{[source]:8,[trim]:.375})
+    await expect(page.getByRole('heading',{name:'Input 9',exact:true})).toBeVisible()
+    await expect(button(page,'+48 V')).toHaveCount(0)
+    const control=page.getByRole('slider',{name:'Line trim'})
+    await expect(control).toHaveAttribute('aria-valuetext','0.0 dB')
+    page.once('dialog',d=>d.accept())
+    await control.press('ArrowDown')
+    await expect(control).toHaveAttribute('aria-valuetext','-0.5 dB')
+    const after=await values(page)
+    expect(after[trim]).toBe(23/64)
+    expect(after[right]).toBe(initial[right])
+    await page.getByLabel('Selected strip').selectOption('/ch/09')
+    await expect(control).toHaveAttribute('aria-valuetext','-0.5 dB')
+  }finally{
+    await set(page,{[source]:initial[source],[trim]:initial[trim]})
+  }
+})
+
 test('Phone layout · history covers linked input readback and blocks another operator’s change',async({page})=>{
   await start(page)
   const left='/ch/05/mix/on'

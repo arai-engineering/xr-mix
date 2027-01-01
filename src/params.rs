@@ -30,6 +30,20 @@ use Access::*;
 use Kind::*;
 const SWITCH: Kind = Enum(1);
 
+/// OSC input sources are zero-based. Only the sixteen physical sockets
+/// have input gains, regardless of which channel uses the socket.
+pub(crate) fn input_socket(values: &Values, strip: &str) -> Option<usize> {
+    let source = values.get(&format!("{strip}/config/insrc"))?.as_u64()?;
+    (source < 16).then(|| source as usize + 1)
+}
+
+/// XR16 and XR16W skip the eight XR18-only mic preamps. Slots 09–16
+/// can echo writes even though they do not control the line inputs.
+pub(crate) fn headamp(input: usize) -> usize {
+    debug_assert!((1..=16).contains(&input));
+    if input <= 8 { input } else { input + 8 }
+}
+
 #[derive(Clone, Copy)]
 struct Spec {
     kind: Kind,
@@ -144,7 +158,7 @@ static PARAMS: LazyLock<BTreeMap<String, Spec>> = LazyLock::new(|| {
     let mut p = Catalog::default();
     for i in 1..=16 {
         p.strip(&format!("/ch/{i:02}"));
-        p.add(format!("/headamp/{i:02}/gain"), Unit, Guarded);
+        p.add(format!("/headamp/{:02}/gain", headamp(i)), Unit, Guarded);
         if i <= 8 {
             p.add(format!("/headamp/{i:02}/phantom"), SWITCH, Guarded);
         }
@@ -327,6 +341,25 @@ mod tests {
 
     fn validate(c: &Change) -> Result<()> {
         super::validate(c, &Values::new())
+    }
+
+    #[test]
+    fn xr16_gains_are_guarded_and_skip_unused_mic_slots() {
+        for input in 1..=16 {
+            let slot = if input <= 8 { input } else { input + 8 };
+            let path = format!("/headamp/{slot:02}/gain");
+            assert!(sensitive(&path) && !scene_safe(&path));
+            assert_eq!(
+                encode(&set(&path, json!(0.140625))).unwrap(),
+                OscType::Float(0.140625)
+            );
+            assert_eq!(writable(&format!("/headamp/{slot:02}/phantom")), input <= 8);
+        }
+        for slot in 9..=16 {
+            let path = format!("/headamp/{slot:02}/gain");
+            assert!(validate(&set(&path, json!(0.5))).is_err());
+            assert_eq!(decode(&path, &OscType::Float(0.5)), None);
+        }
     }
 
     #[test]

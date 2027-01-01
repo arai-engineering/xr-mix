@@ -1,6 +1,6 @@
 //! Streamable HTTP MCP. Every write goes through the same command path as the console.
 
-use crate::{Agent, App, Change, State, Values};
+use crate::{Agent, App, Change, State, Values, params};
 use axum::{Router, extract::Request, http::StatusCode, routing::any};
 use rmcp::{
     ServerHandler,
@@ -480,7 +480,7 @@ fn routing(state: &State, target: Option<&str>) -> Value {
         .map(|p| {
             json!({
                 "strip":strip_view(v,&p),
-                "input_socket":v.get(&format!("{p}/config/insrc")).and_then(Value::as_u64).map(|n| n+1),
+                "input_socket":params::input_socket(v, &p),
                 "return_enabled":v.get(&format!("{p}/preamp/rtnsw")),
                 "return_source":v.get(&format!("{p}/config/rtnsrc")),
                 "insert":select(v,&[&format!("{p}/insert/")]),
@@ -580,17 +580,15 @@ impl Mixer {
         }))
     }
 
-    /// Inspect a strip, including raw OSC values for processing, identifiers, sends and assigned preamp.
+    /// Inspect a strip, including raw OSC values for processing, identifiers, sends and the assigned mic preamp or line trim.
     #[tool(annotations(read_only_hint = true))]
     async fn get_channel(&self, Parameters(arg): Parameters<Strip>) -> Reply {
         let path = arg.channel.path()?;
         let s = self.app.state.read().await;
         let v = &s.values;
-        let preamp = v
-            .get(&format!("{path}/config/insrc"))
-            .and_then(Value::as_u64)
-            .filter(|i| *i < 16)
-            .map(|i| select(v, &[&format!("/headamp/{:02}/", i + 1)]));
+        let preamp = params::input_socket(v, &path)
+            .map(params::headamp)
+            .map(|id| select(v, &[&format!("/headamp/{id:02}/")]));
         Ok(CallToolResult::structured(json!({
             "connected":s.connected,"strip":strip_view(v,&path),"sends":sends(v,&path),
             "parameters":select(v,&[&format!("{path}/")]),"preamp":preamp
@@ -830,6 +828,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn line_trim_follows_the_input_patch_and_requires_approval() {
+        let app = crate::test_app().await;
+        app.db.issue("agent", "studio", "test-token", 300).unwrap();
+        let api =
+            crate::server::router(app.clone(), "127.0.0.1:8787".parse().unwrap(), true, false);
+        {
+            let mut s = app.state.write().await;
+            s.values.insert("/ch/01/config/insrc".into(), json!(15));
+            s.values.insert("/ch/02/config/insrc".into(), json!(16));
+        }
+        for (channel, id) in [(1, 24), (9, 17), (10, 18)] {
+            let result = call(&api, "get_channel", json!({"channel":channel})).await;
+            let path = format!("/headamp/{id}/gain");
+            assert_eq!(result["structuredContent"]["preamp"], json!({(path):0.375}));
+        }
+        let invalid = call(&api, "get_channel", json!({"channel":2})).await;
+        assert_eq!(invalid["structuredContent"]["preamp"], Value::Null);
+        let mic = call(&api, "get_channel", json!({"channel":8})).await;
+        let preamp = &mic["structuredContent"]["preamp"];
+        assert!(preamp["/headamp/08/gain"].is_number());
+        assert_eq!(preamp["/headamp/08/phantom"], 0);
+
+        app.db.arm(true).unwrap();
+        let trim = json!({"changes":[{"path":"/headamp/17/gain","value":0.140625}]});
+        let validation = call(&api, "validate_changes", trim.clone()).await;
+        assert_eq!(validation["structuredContent"]["requires_approval"], true);
+        let proposal = call(&api, "apply_changes", trim).await;
+        let id = proposal["structuredContent"]["pending"].as_str().unwrap();
+        assert_eq!(app.state.read().await.values["/headamp/17/gain"], 0.375);
+        app.command(None, json!({"action":"approve","confirm":true,"id":id}))
+            .await
+            .unwrap();
+        let result = call(&api, "get_channel", json!({"channel":9})).await;
+        assert_eq!(
+            result["structuredContent"]["preamp"]["/headamp/17/gain"],
+            0.140625
+        );
+    }
+
+    #[tokio::test]
     async fn advisor_http_allows_only_a_listed_check_and_never_grants_write_access() {
         let app = crate::test_app().await;
         app.db
@@ -838,11 +876,11 @@ mod tests {
         app.db.set_arm(true, true).unwrap();
         let mut dynamics = [0.; 39];
         dynamics[16] = -12.;
-        app.state
-            .write()
-            .await
-            .telemetry
-            .fill_window([-15.; 40], dynamics, [-90.; 100]);
+        {
+            let mut s = app.state.write().await;
+            s.values.insert("/ch/01/config/insrc".into(), json!(8));
+            s.telemetry.fill_window([-15.; 40], dynamics, [-90.; 100]);
+        }
         let api =
             crate::server::router(app.clone(), "127.0.0.1:8787".parse().unwrap(), true, false);
         let report = call(&api, "get_mix_report", json!({"seconds":15})).await;
@@ -878,6 +916,8 @@ mod tests {
             .readbacks(&s.values)
             .unwrap();
         assert_eq!(keys["/ch/01/dyn/thr"], 0.5);
+        assert_eq!(keys["/headamp/17/gain"], 0.375);
+        assert!(!keys.contains_key("/headamp/01/gain"));
         assert_eq!(keys["/config/chlink/1-2"], 0);
         assert_eq!(keys["/dca/1/on"], 1);
     }
